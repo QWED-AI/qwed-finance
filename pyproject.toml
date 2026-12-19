@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "qwed-finance"
 version = "3.0.1"
-description = "Deterministic verification of AI-generated financial figures and messages: NPV, IRR, Black-Scholes, YTM, VaR, AML/KYC rules with Z3, ISO 20022 and SWIFT MT. Fails closed; does not execute payments."
+description = "Deterministic verification of AI-generated financial figures and messages: NPV, IRR, Black-Scholes, YTM, VaR, AML rules with Z3, KYC checks, ISO 20022 and SWIFT MT. Fails closed; does not execute payments."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
