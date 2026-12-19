@@ -1,7 +1,7 @@
 {
     "name": "@qwed-ai/finance",
     "version": "3.0.1",
-    "description": "TypeScript wrapper for QWED-Finance - Deterministic verification for banking AI",
+    "description": "TypeScript wrapper for QWED Finance (needs Python and qwed-finance): checks NPV, loan payments, AML flags and payment tokens. Fails closed; does not execute payments.",
     "main": "dist/index.js",
     "types": "dist/index.d.ts",
     "scripts": {
