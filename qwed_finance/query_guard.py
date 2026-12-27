@@ -23,7 +23,7 @@ from ._sql_analysis import (
     restricted_column_violations,
     table_key,
 )
-from ._sql_text import STRING, inside_quote_pairs, split_sql
+from ._sql_text import STRING, Segment, inside_quote_pairs, split_sql
 
 
 class QueryRisk(Enum):
@@ -47,6 +47,7 @@ class QueryResult:
 
 _NUMBER = re.compile(r"-?\d{1,40}(?:\.\d{1,40})?", re.ASCII)
 _TOO_LARGE = 10**40
+_EDGE = "%_ \t\r\n"
 _WORD = re.compile(r"\w+")
 _NOT_ONE_LITERAL = (
     "Possible SQL injection: the user input is not confined to one string or "
@@ -76,6 +77,27 @@ def _column_name(entry: str) -> str:
     if not isinstance(entry, str):
         raise ValueError(f"A restricted column must be a string, not {type(entry).__name__}")
     return parse_table_name(entry)[-1][0]
+
+
+def _is_escaped(sql: str, string: Segment, text: str, start: int, end: int) -> bool:
+    """Whether the place is part of *text* with its quotes doubled, where the
+    quote at the edge of *text* is also at the edge of the string.
+
+    For O' the string is 'O'''. In 'O'' AND kind = ''x' the quote was not
+    doubled: it is O' and 'x, which made one string of two. Only spaces and
+    the signs of LIKE, % and _, may stand between the text and the edge.
+    """
+    core = text.strip("'")
+    if not core:
+        return False
+    before = len(text) - len(text.lstrip("'"))
+    after = len(text) - len(text.rstrip("'"))
+    first, last = start - before, end + after
+    return (
+        sql[first:last].lower() == text.replace("'", "''").lower()
+        and (not before or not sql[string.start + 1:first].strip(_EDGE))
+        and (not after or not sql[last:string.end - 1].strip(_EDGE))
+    )
 
 
 class QueryGuard:
@@ -235,6 +257,9 @@ class QueryGuard:
         A query parameter is safer still, but the query's text cannot show
         which value the application binds to it. Say so with ``bound``.
 
+        Check every input that goes into the query, each with a call of its
+        own: two that look harmless can change the query together.
+
         Args:
             sql_query: The full SQL query
             user_input: The user-provided input that's in the query, as the
@@ -279,7 +304,7 @@ class QueryGuard:
         places = self._places(sql_query, text)
         if not places:
             return None if bound else _INPUT_NOT_FOUND
-        if _NUMBER.fullmatch(text) or self._inside_strings(sql_query, places):
+        if _NUMBER.fullmatch(text) or self._inside_strings(sql_query, text, places):
             return None
         return _NOT_ONE_LITERAL
 
@@ -298,7 +323,7 @@ class QueryGuard:
                 places.append(match.span(1))
         return places
 
-    def _inside_strings(self, sql_query: str, places: List[Tuple[int, int]]) -> bool:
+    def _inside_strings(self, sql_query: str, text: str, places: List[Tuple[int, int]]) -> bool:
         # Text that split_sql refuses has no tree, so it does not get here.
         strings = [s for s in split_sql(sql_query, self.dialect) if s.kind == STRING]
         starts = [string.start for string in strings]
@@ -306,7 +331,11 @@ class QueryGuard:
         for start, end in places:
             # The last string that starts before the place.
             at = bisect_right(starts, start - 1) - 1
-            if at < 0 or end >= strings[at].end or start in broken or end in broken:
+            if at < 0 or end >= strings[at].end:
+                return False
+            if (start in broken or end in broken) and not _is_escaped(
+                sql_query, strings[at], text, start, end
+            ):
                 return False
         return True
 

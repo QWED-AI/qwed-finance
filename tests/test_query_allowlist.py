@@ -415,6 +415,11 @@ def test_restricted_columns_are_refused_wherever_named(sql):
     "SELECT q.* FROM ((SELECT id FROM accounts) q JOIN users ON true)",
     "WITH q AS (SELECT id FROM accounts) SELECT (SELECT q.* FROM users) FROM q",
     "SELECT * FROM (accounts JOIN users ON true)",
+    # SQLite reads q.* from the q in the brackets too.
+    "SELECT q.* FROM (users u JOIN accounts q ON true), (SELECT id FROM users) q",
+    "SELECT q.* FROM (accounts q), (SELECT id FROM users) q", "SELECT q.* FROM (SELECT id FROM users) q, (accounts q)",
+    "SELECT q.* FROM (SELECT id FROM users) q JOIN ((users u JOIN accounts q ON true) JOIN users w ON true) ON true",
+    "SELECT q.*", "SELECT q.* FROM (SELECT id FROM users) q, accounts q", "WITH q AS (SELECT id FROM users) SELECT q.* FROM q, (accounts q)",
     "SELECT t FROM accounts t", "SELECT accounts FROM accounts", "SELECT T FROM accounts t", "SELECT (t) FROM accounts t",
     "SELECT COALESCE(t, t) FROM accounts t", "SELECT CAST(t AS text) FROM accounts t", "SELECT MAX(t) FROM accounts t",
     "SELECT q FROM (accounts JOIN users ON true) q", "SELECT row_to_json(t) FROM accounts t",
@@ -564,6 +569,28 @@ def test_input_in_half_of_a_doubled_quote_is_refused():
     # 'ab''c' holds ab' only as half of the pair that stands for one quote.
     assert QueryGuard().verify_no_injection("SELECT id FROM accounts WHERE n = 'ab''c'", "ab'").safe is False
     assert QueryGuard().verify_no_injection("SELECT id FROM accounts WHERE n = 'ab''c'", "'c").safe is False
+    # Nothing shows which half of the pair came from the input.
+    assert QueryGuard().verify_no_injection("SELECT id FROM accounts WHERE n = 'ab''c'", "'").safe is False
+    assert QueryGuard().verify_no_injection("SELECT id FROM accounts WHERE n = 'ab''''c'", "''").safe is False
+
+
+@pytest.mark.parametrize("text", ["O'", "'O", "'O'", "O''", "'' O", "O'B'", "é'", "x' OR 1=1 --'", "a%'", " 'O", "O' ", "\tO'\n"])
+@pytest.mark.parametrize("where", ["n = '{0}'", "n LIKE '%{0}%'", "n LIKE '_{0}'", "n = '{0}' OR m = '{0}'", "n = 'x' AND m = '{0}'"])
+def test_a_quote_at_the_edge_of_the_input_passes_when_escaped(text, where):
+    check = QueryGuard().verify_no_injection
+    escaped = "SELECT id FROM accounts WHERE " + where.format(text.replace("'", "''"))
+    assert check(escaped, text).violations == []
+    assert check(escaped.lower(), text).violations == []
+
+
+@pytest.mark.parametrize("first,second", [
+    ("O'", "'="), ("a'", "')"), ("O'", "'1"), ("x'", "'--"), ("O'", "' OR 1=1 --'"), ("O'", " OR 1=1 --"), ("%'", "'%"), ("'", "'"),
+])
+def test_two_inputs_that_change_the_query_together_are_refused(first, second):
+    # Not escaped: the two strings become one, or the second one is code.
+    sql = f"SELECT id FROM accounts WHERE n = '{first}' AND m = '{second}'"
+    check = QueryGuard().verify_no_injection
+    assert not (check(sql, first).safe and check(sql, second).safe)
 
 
 # ==================== Text two databases read differently ====================

@@ -220,6 +220,7 @@ The guard admits what it knows and refuses the rest:
 - **User input** (`verify_no_injection`) must lie inside one string or be a
   number. If your application passes it separately, as a query parameter, say
   so with `bound=True`: the query's text cannot show what is bound to a `?`.
+  Check every input: two that look harmless can change the query together.
 
 Set `dialect` to the database that runs the query: `"postgres"` (default),
 `"mysql"` (also MariaDB) or `"sqlite"`. Text that these databases read in

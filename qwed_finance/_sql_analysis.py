@@ -559,17 +559,26 @@ def _reads_checked_query(source: Optional[exp.Expression], dialect: str) -> bool
 
 def _starred_sources(select: exp.Select, item: exp.Expression) -> List[Optional[exp.Expression]]:
     """What ``*`` reads in *select*: every source, or for ``q.*`` those that
-    go by the name q. ``[None]`` when that cannot be told."""
+    go by the name q. ``[None]`` when that cannot be told, as with a join in
+    brackets: SQLite reads ``q.*`` from the tables inside it too."""
     clause = _from_clause(select)
     sources = [clause.this if clause is not None else None]
     sources += [join.this for join in select.args.get("joins") or []]
     if not isinstance(item, exp.Column):
         return sources
-    if item.args.get("db"):
+    if item.args.get("db") or not all(_has_one_name(source) for source in sources):
         return [None]
     wanted = spellings(item.table)
-    named = [s for s in sources if s is not None and spellings(s.alias_or_name) & wanted]
-    return named or [None]
+    return [s for s in sources if spellings(s.alias_or_name) & wanted] or [None]
+
+
+def _has_one_name(source: Optional[exp.Expression]) -> bool:
+    """Whether *source* is one table or subquery, not a join."""
+    if source is None or source.args.get("joins"):
+        return False
+    if isinstance(source, exp.Subquery):
+        return _unwrapped(source).key in known.QUERY_NODES
+    return isinstance(source, exp.Table)
 
 
 def _star_is_checked(star: exp.Star, dialect: str) -> bool:
