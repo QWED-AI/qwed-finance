@@ -408,12 +408,27 @@ def _is_loose_dot(tokens: list, at: int, names: Set[int]) -> bool:
     return tokens[at + 1].start not in names and tokens[at + 1].token_type != TokenType.STAR
 
 
+def _check_types(found: Analysis, tokens: list, root: exp.Expression) -> None:
+    """PostgreSQL: check each type by the name written in the query."""
+    names = _name_starts(root)
+    for token in tokens:
+        if token.token_type.name not in known.DATA_TYPES or token.start in names:
+            continue
+        if " ".join(token.text.upper().split()) not in known.POSTGRES_TYPE_NAMES:
+            found.refuse(f"Data type not known to be safe: {token.text[:_MAX_LABEL]}")
+
+
+def _name_starts(root: exp.Expression) -> Set[int]:
+    """Where in the query the names of the tree start."""
+    return {name.meta.get("start", -1) for name in root.find_all(exp.Identifier)}
+
+
 def _check_nothing_is_lost(found: Analysis, tokens: list, root: exp.Expression, dialect: str) -> None:
     """Refuse a query of which sqlglot left something out or added
     something. It mends text that is not SQL: it reads ``x..accounts`` and
     ``FROM FROM.accounts`` as the table accounts, and from version 30
     ``TABLE users`` as a SELECT."""
-    names = {name.meta.get("start", -1) for name in root.find_all(exp.Identifier)}
+    names = _name_starts(root)
     # The n in :n and %(n)s, and the s in %s, are part of a parameter.
     parameters = {parameter.name for parameter in root.find_all(exp.Placeholder)}
     if parameters:
@@ -510,6 +525,8 @@ def analyse(sql: str, dialect: str) -> Analysis:
         tokens = sqlglot.tokenize(text, read=dialect)
         _check_calls(found, tokens, root, dialect)
         _check_nothing_is_lost(found, tokens, root, dialect)
+        if dialect == "postgres":
+            _check_types(found, tokens, root)
         found.tree = root
     except UnreadableSQL as error:
         found.refuse(error.violation)

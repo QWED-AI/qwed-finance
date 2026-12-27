@@ -226,8 +226,10 @@ Set `dialect` to the database that runs the query: `"postgres"` (default),
 different ways, such as a backslash in a string, is refused.
 
 **Not covered:** how much a query costs to run, functions that your database
-defines itself under the name of a built-in one, and restricted data inside a
-JSON column that is read whole (restrict that column). Give the database user
+defines itself under the name of a built-in one (with `dialect="mysql"` on
+MariaDB, that includes `ANY_VALUE` and `GROUPING`, which only MySQL has built
+in), and restricted data inside a JSON column that is read whole (restrict that
+column). Give the database user
 read-only rights as well: the guard is one layer, not the only one.
 
 ### 6. Cross Guard (Multi-Layer Verification)

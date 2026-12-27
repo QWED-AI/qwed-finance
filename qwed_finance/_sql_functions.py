@@ -69,6 +69,17 @@ TYPE_WORDS = frozenset({
     "TIMESTAMPTZ", "VARCHAR", "VARYING",
 })
 
+# The types above as PostgreSQL names them. sqlglot knows the names of every
+# database, so it reads x::datetime as a type that PostgreSQL does not have:
+# there it is one that someone made, with functions of its own. MySQL and
+# SQLite have no such types.
+POSTGRES_TYPE_NAMES = frozenset({
+    "BIGINT", "BOOL", "BOOLEAN", "CHAR", "CHAR VARYING", "CHARACTER", "CHARACTER VARYING",
+    "DATE", "DEC", "DECIMAL", "DOUBLE PRECISION", "FLOAT", "FLOAT4", "FLOAT8", "INT", "INT2",
+    "INT4", "INT8", "INTEGER", "INTERVAL", "JSON", "JSONB", "NCHAR", "NUMERIC", "REAL",
+    "SMALLINT", "TEXT", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "UUID", "VARCHAR",
+})
+
 # Words of a clause that sqlglot's tokenizer reads as names: WITHIN GROUP,
 # NULLS LAST, EXTRACT(YEAR FROM ...), OVERLAY(... PLACING ...).
 CLAUSE_WORDS = frozenset({

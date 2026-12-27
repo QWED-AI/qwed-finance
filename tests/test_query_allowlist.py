@@ -15,7 +15,7 @@ from sqlglot.errors import ParseError
 from _sql_samples import CALLS, query
 from qwed_finance import CrossGuard, QueryGuard
 from qwed_finance import _sql_analysis, _sql_text, query_guard
-from qwed_finance._sql_functions import FUNCTIONS
+from qwed_finance._sql_functions import FUNCTIONS, POSTGRES_TYPE_NAMES
 from qwed_finance.query_guard import QueryRisk
 
 DIALECTS = ("postgres", "mysql", "sqlite")
@@ -262,6 +262,26 @@ def test_functions_as_tables_are_refused(source):
 ])
 def test_unknown_types_and_operators_are_refused(cast):
     assert _tables(f"SELECT {cast} FROM accounts").safe is False
+
+
+@pytest.mark.parametrize("name", [
+    "datetime", "DateTime", "string", "number", "tinyint", "nvarchar", "double", "uint", "int64", "clob", "long",
+    '"text"', "public.text", "mytype",
+])
+def test_types_postgres_does_not_have_are_refused(name):
+    # There, each would be a type that someone made in the database.
+    for sql in (f"SELECT CAST(x AS {name}) FROM accounts", f"SELECT x::{name} FROM accounts", f"SELECT x :: {name}(3) FROM accounts"):
+        assert _tables(sql).safe is False
+
+
+@pytest.mark.parametrize("name", sorted(POSTGRES_TYPE_NAMES) + ["double\n  precision", "timestamp with time zone"])
+def test_types_postgres_has_pass(name):
+    assert _tables(f"SELECT CAST(x AS {name}), x::{name.lower()} FROM accounts").violations == []
+
+
+def test_a_type_name_can_be_a_column_name():
+    assert _tables("SELECT string, a.number, id AS datetime FROM accounts a").violations == []
+    assert _tables("SELECT CAST(x AS DATETIME) FROM accounts", dialect="mysql").violations == []
 
 
 # ==================== #53, #55, #109: tables ====================

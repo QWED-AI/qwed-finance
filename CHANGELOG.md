@@ -20,7 +20,8 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
     without comments between the words, and so is a second statement.
   - *Functions:* one that is not on the list for the database is refused
     (`pg_read_file`, `dblink_exec`, `setval`, `LOAD_FILE`, or your own), as
-    is a function used as a table.
+    is a function used as a table. A PostgreSQL cast must name a type that
+    PostgreSQL has: `x::datetime` would be one that someone made there.
   - *Tables:* a name must match in full. `secret.accounts` and
     `"ACCOUNTS"` are not `accounts`. The name of a CTE is not a table, and
     hides one only where SQL says it does. An empty allow-list allows no
