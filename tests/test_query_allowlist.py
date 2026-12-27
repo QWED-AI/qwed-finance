@@ -463,6 +463,54 @@ def test_a_star_beside_a_join_in_brackets_is_refused(sql, dialect):
     assert _columns(sql.replace("q.*", "q.id"), dialect=dialect).violations == []
 
 
+# The brackets hold a subquery and a table joined to it.
+JOINS_IN_BRACKETS = [
+    "(SELECT id FROM users) q CROSS JOIN accounts",
+    "(SELECT id FROM users) q JOIN accounts ON true",
+    "(SELECT id FROM users) q CROSS JOIN (SELECT id FROM users) r CROSS JOIN accounts",
+    "((SELECT id FROM users) q CROSS JOIN accounts)",
+    "((SELECT id FROM users) q CROSS JOIN accounts) CROSS JOIN users",
+    "((SELECT id FROM users)) q CROSS JOIN accounts",
+    "(SELECT id FROM users UNION SELECT id FROM users) q CROSS JOIN accounts",
+    "accounts CROSS JOIN (SELECT id FROM users) q",
+    "accounts CROSS JOIN users",
+    "accounts",
+]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("join", JOINS_IN_BRACKETS)
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM ({})", "SELECT * FROM ({}) AS j", "SELECT j.* FROM ({}) AS j", "SELECT j.* FROM ({}) j",
+    "SELECT * FROM (({}))", "SELECT id FROM users WHERE EXISTS (SELECT * FROM ({}))",
+    "SELECT * FROM users JOIN ({}) ON true", "WITH w AS (SELECT * FROM ({})) SELECT id FROM w",
+    # A column of the join by a new name.
+    "SELECT x FROM ({}) AS j(a, x)", "SELECT x FROM ({}) j(a, x)", "SELECT j.x FROM (({})) AS j (a, x)",
+    "SELECT id FROM users WHERE EXISTS (SELECT x FROM ({}) AS j(a, x))",
+    "SELECT x FROM users JOIN ({}) AS j(a, x) ON true",
+])
+def test_a_join_in_brackets_is_not_a_checked_subquery(sql, join, dialect):
+    result = _columns(sql.format(join), dialect=dialect)
+    assert "Restricted columns cannot be ruled out" in str(result.violations)
+
+
+@pytest.mark.parametrize("join", JOINS_IN_BRACKETS)
+def test_a_row_of_a_join_in_brackets_is_refused(join):
+    assert "whole row" in str(_columns(f"SELECT j FROM ({join}) AS j").violations)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("sql", [
+    "SELECT * FROM ((SELECT id FROM accounts))", "SELECT * FROM (((SELECT id FROM accounts) q))",
+    "SELECT q.* FROM ((SELECT id FROM accounts)) AS q", "SELECT x FROM ((SELECT id FROM accounts)) AS q(x)",
+    "SELECT x FROM (SELECT a.id FROM accounts a JOIN users u ON a.id = u.id) AS q(x)",
+    "SELECT x FROM (SELECT id FROM accounts UNION SELECT id FROM users) AS q(x)",
+    "SELECT j.id FROM ((SELECT id FROM users) q CROSS JOIN accounts) AS j",
+])
+def test_a_subquery_in_more_brackets_still_passes(sql, dialect):
+    assert _columns(sql, dialect=dialect).violations == []
+
+
 @pytest.mark.parametrize("dialect", DIALECTS)
 @pytest.mark.parametrize("item", [
     "SQL_CACHE ssn", "sql_cache SSN", "DISTINCT SQL_CACHE ssn", "ALL SQL_CACHE ssn", "id, SQL_CACHE ssn",
@@ -757,7 +805,7 @@ def test_names_that_are_not_names():
     "SELECT * FROM accounts", "SELECT id IN pins FROM accounts", "SELECT id FROM accounts NATURAL JOIN users",
     "SELECT id FROM accounts WHERE id IN (SELECT id FROM users)", "WITH users AS (SELECT 1 AS id) SELECT id FROM users",
     "SELECT accounts.id FROM accounts JOIN users USING (ssn)", "SELECT [ssn] FROM accounts", "SELECT `ssn` FROM accounts",
-    *BRACKETED_STARS,
+    *BRACKETED_STARS, *(f"SELECT * FROM ({join})" for join in JOINS_IN_BRACKETS),
 ])
 def test_sqlite_reads_no_more_than_was_allowed(sql):
     reads = set()

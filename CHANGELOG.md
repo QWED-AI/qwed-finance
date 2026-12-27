@@ -28,8 +28,9 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
     table instead of all of them.
   - *Restricted columns:* `SELECT *`, a whole row (`SELECT t FROM t`,
     `t.to_json`), `NATURAL JOIN`, `USING (ssn)`, renamed columns and a path
-    into a JSON value are refused. So is a restricted name used as an alias
-    without `AS`: MariaDB reads `SELECT SQL_CACHE ssn` as the column.
+    into a JSON value are refused. A join in brackets counts as the tables
+    in it, also when a subquery comes first. A restricted name used as an
+    alias without `AS` is refused too: MariaDB reads `SELECT SQL_CACHE ssn` as the column.
   - *Injection:* `verify_no_injection` checks that the input is in the
     query and stays inside one string or number. There is no list of
     patterns to get around. A query with a parameter is not enough, since

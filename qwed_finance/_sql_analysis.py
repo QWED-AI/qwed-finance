@@ -562,13 +562,25 @@ def _is_row_count(star: exp.Star) -> bool:
     return isinstance(parent, exp.Count) and parent.this is star and not parent.expressions
 
 
+def _holds_only_a_query(source: Optional[exp.Expression]) -> bool:
+    """Whether *source* is one query in brackets, however many. In
+    ``((SELECT id FROM t) q JOIN accounts)`` the brackets hold a join too."""
+    if not isinstance(source, exp.Subquery):
+        return False
+    while isinstance(source, exp.Subquery):
+        if source.args.get("joins"):
+            return False
+        source = source.this
+    return isinstance(source, exp.Expression) and source.key in known.QUERY_NODES
+
+
 def _reads_checked_query(source: Optional[exp.Expression], dialect: str) -> bool:
     """Whether *source* is a subquery or CTE, whose own columns are checked
     where it is written."""
     if source is None or source.args.get("joins"):
         return False
     if isinstance(source, exp.Subquery):
-        return _unwrapped(source).key in known.QUERY_NODES
+        return _holds_only_a_query(source)
     return isinstance(source, exp.Table) and _is_cte(source, dialect)
 
 
@@ -591,9 +603,7 @@ def _has_one_name(source: Optional[exp.Expression]) -> bool:
     """Whether *source* is one table or subquery, not a join."""
     if source is None or source.args.get("joins"):
         return False
-    if isinstance(source, exp.Subquery):
-        return _unwrapped(source).key in known.QUERY_NODES
-    return isinstance(source, exp.Table)
+    return isinstance(source, exp.Table) or _holds_only_a_query(source)
 
 
 def _star_is_checked(star: exp.Star, dialect: str) -> bool:
@@ -620,9 +630,13 @@ def _is_natural(join: exp.Join) -> bool:
     return str(join.args.get("method") or "").upper() == "NATURAL"
 
 
-def _renames_columns(table: exp.Table) -> bool:
-    alias = table.args.get("alias")
-    return alias is not None and bool(alias.args.get("columns"))
+def _renames_columns(source: exp.Expression) -> bool:
+    """Whether *source*, a table or a join in brackets, gives its columns new
+    names. A subquery may: its own columns are checked where it is written."""
+    alias = source.args.get("alias")
+    if alias is None or not alias.args.get("columns"):
+        return False
+    return not _holds_only_a_query(source)
 
 
 def _unnamed_reads(root: exp.Expression, dialect: str) -> Iterator[str]:
@@ -631,7 +645,7 @@ def _unnamed_reads(root: exp.Expression, dialect: str) -> Iterator[str]:
         yield "* reads every column"
     if any(_is_natural(join) for join in root.find_all(exp.Join)):
         yield "NATURAL JOIN compares every shared column"
-    if any(_renames_columns(table) for table in root.find_all(exp.Table)):
+    if any(_renames_columns(source) for source in root.find_all(exp.Table, exp.Subquery)):
         yield "a table's columns are renamed"
     if any(node.key in known.PATH_NODES for node in root.walk()):
         yield "a JSON or array value is read by path"
