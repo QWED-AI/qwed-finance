@@ -812,7 +812,13 @@ class CrossGuard:
             
         Returns:
             CrossGuardResult
+
+        Raises:
+            ValueError: if allowed_tables or pii_columns is None or one string
         """
+        if allowed_tables is None:
+            # To QueryGuard, None means every table.
+            raise ValueError("allowed_tables must be a list of names, not None")
         violations = []
         guard_results = {}
         receipts = []

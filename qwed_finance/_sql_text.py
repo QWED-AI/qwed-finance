@@ -14,6 +14,8 @@ split another way:
 - a string with a prefix (``E'...'``, ``U&'...'``, ``_utf8'...'``) and a
   dollar-quoted string;
 - a string in double quotes in MySQL, which ANSI_QUOTES turns into a name;
+- a number with letters right after it: MySQL reads ``1e1FROM users`` as
+  ``1e1 FROM users``, and ``1FROM users`` as a column named 1FROM;
 - control characters, a lone carriage return, and invisible or unusual
   characters outside strings and comments.
 
@@ -45,6 +47,10 @@ EXECUTABLE_COMMENT_VIOLATION = (
 )
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)")
+# A digit that starts a word, unless a whole number starts there: 1, 1.5,
+# 1e+5 or 0x1F.
+_NUMBER = r"(?:\d+(?:[eE][+-]?\d+)?|0[xX][0-9a-fA-F]+)(?!\w)(?!\.[^\W\d])"
+_GLUED_NUMBER = re.compile(rf"(?<!\w)(?!{_NUMBER})\d")
 _WHITESPACE = " \t\r\n"
 _NAME_QUOTES = {"postgres": '"', "mysql": "`", "sqlite": '"`'}
 
@@ -150,6 +156,8 @@ def _check_code(code: str, dialect: str) -> None:
         raise UnreadableSQL(f"Unexpected {found} outside a string")
     if re.search(r"\$(?!\d)", code, re.ASCII) or re.search(r"\w\$", code):
         raise UnreadableSQL("$ is only supported in a numbered parameter such as $1")
+    if _GLUED_NUMBER.search(code):
+        raise UnreadableSQL("A number with letters right after it: put a space between them, or quote a name")
 
 
 def _check_depth(sql: str, segments: List[Segment]) -> None:

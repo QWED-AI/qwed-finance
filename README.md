@@ -216,7 +216,8 @@ The guard admits what it knows and refuses the rest:
   empty allow-list allows no table.
 - **Restricted columns** (`verify_column_access`). Naming one is refused, and
   so is a read that could reach one unnamed: `SELECT *` from a table, a whole
-  row, `NATURAL JOIN`, or a path into a JSON value. `COUNT(*)` is fine.
+  row, `NATURAL JOIN`, or a path into a JSON value. `COUNT(*)` is fine. To use
+  a restricted name as an alias, write `AS`: `SELECT NULL AS ssn`.
 - **User input** (`verify_no_injection`) must lie inside one string or be a
   number. If your application passes it separately, as a query parameter, say
   so with `bound=True`: the query's text cannot show what is bound to a `?`.
@@ -224,7 +225,8 @@ The guard admits what it knows and refuses the rest:
 
 Set `dialect` to the database that runs the query: `"postgres"` (default),
 `"mysql"` (also MariaDB) or `"sqlite"`. Text that these databases read in
-different ways, such as a backslash in a string, is refused.
+different ways, such as a backslash in a string or a number glued to a word
+(`1e1FROM users`), is refused.
 
 **Not covered:** how much a query costs to run, functions that your database
 defines itself under the name of a built-in one (with `dialect="mysql"` on

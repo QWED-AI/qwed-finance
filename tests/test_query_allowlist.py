@@ -463,6 +463,28 @@ def test_a_star_beside_a_join_in_brackets_is_refused(sql, dialect):
     assert _columns(sql.replace("q.*", "q.id"), dialect=dialect).violations == []
 
 
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("item", [
+    "SQL_CACHE ssn", "sql_cache SSN", "DISTINCT SQL_CACHE ssn", "ALL SQL_CACHE ssn", "id, SQL_CACHE ssn",
+    "SQL_CACHE/**/ssn", "SQL_CACHE\tssn", "SQL_CACHE\nssn", "HIGH_PRIORITY ssn", "id, name ssn", "NULL ssn",
+])
+def test_a_restricted_name_after_a_word_needs_as(item, dialect):
+    """MariaDB reads SELECT SQL_CACHE ssn as the column ssn."""
+    assert _columns(f"SELECT {item} FROM accounts", dialect=dialect).safe is False
+    assert _columns(f"SELECT id FROM (SELECT {item} FROM accounts) q", dialect=dialect).safe is False
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_an_alias_with_as_or_another_name_passes(dialect):
+    for item in ("NULL AS ssn", "'hidden' as ssn", "MAX(id) AS/**/ssn", "id total", "id, name label"):
+        assert _columns(f"SELECT {item} FROM accounts", dialect=dialect).safe is True
+
+
+def test_a_quoted_alias_needs_as_too():
+    assert _columns("SELECT SQL_CACHE `ssn` FROM accounts", dialect="mysql").safe is False
+    assert _columns("SELECT NULL AS `ssn` FROM accounts", dialect="mysql").safe is True
+
+
 def test_whole_rows_are_a_postgres_form():
     assert _columns("SELECT t FROM accounts t", dialect="sqlite").safe is True
     assert _columns("SELECT data->>'ssn' FROM accounts", dialect="sqlite").safe is False
@@ -628,6 +650,33 @@ def test_ambiguous_text_is_refused(sql, dialect):
     assert _tables(sql, dialect=dialect).safe is False
 
 
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("number", [
+    "1e1", "1E1", "1e+1", "1e-1", "0e0", "1.5", "1.", "1.e1", ".5", "1", "0x1", "0xAB", "0b1", "1_0", "t.1e1", "$1", "-1e1",
+])
+def test_a_number_glued_to_a_word_is_refused(number, dialect):
+    """MySQL reads 1e1FROM users as 1e1 FROM users, sqlglot as a name."""
+    for sql in (
+        f"SELECT id, {number}FROM users", f"SELECT id, {number}from users", f"SELECT {number}FROM users",
+        f"SELECT id FROM accounts UNION SELECT id, {number}FROM users",
+        f"SELECT id FROM (SELECT ssn, {number}FROM users) q",
+    ):
+        assert _tables(sql, dialect=dialect).safe is False
+        assert QueryGuard(dialect=dialect).verify_readonly_safety(sql).safe is False
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_numbers_that_end_before_the_next_word_pass(dialect):
+    for number in ("1", "1.5", "1e1", "1e+1", "1E-1", "10*2", "(1)", "1/**/"):
+        assert _tables(f"SELECT id, {number} FROM accounts", dialect=dialect).safe is True
+    assert _tables("SELECT t1.id2 FROM accounts t1 WHERE t1.id2=1", dialect=dialect).safe is True
+
+
+def test_a_name_that_starts_with_a_digit_must_be_quoted():
+    assert _tables("SELECT id FROM 2fa", ('"2fa"',), "mysql").safe is False
+    assert _tables("SELECT id FROM `2fa`", ('"2fa"',), "mysql").safe is True
+
+
 def test_mysql_hash_comments_end_at_the_line():
     assert _tables("SELECT id # , ssn\nFROM accounts", dialect="mysql").safe is True
     assert _tables("SELECT id FROM accounts # x\n, users", dialect="mysql").safe is False
@@ -786,6 +835,14 @@ def test_cross_guard_applies_every_rule():
         assert result.violations
     with pytest.raises(ValueError):
         check(PLAIN, "accounts", ["ssn"])
+
+
+def test_cross_guard_does_not_read_none_as_every_table():
+    check = CrossGuard().verify_query_with_pii_protection
+    with pytest.raises(ValueError):
+        check(PLAIN, None, ["ssn"])
+    with pytest.raises(ValueError):
+        check(PLAIN, ["accounts"], None)
 
 
 def test_cross_guard_takes_the_dialect():

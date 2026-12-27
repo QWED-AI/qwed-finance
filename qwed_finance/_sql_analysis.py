@@ -53,6 +53,8 @@ class Analysis:
     combines_sources: bool = False
     tables: List[TableName] = field(default_factory=list)
     tree: Optional[exp.Expression] = None
+    # The names given to a value without AS, as x in SELECT id x.
+    bare_aliases: List[str] = field(default_factory=list)
 
     def refuse(self, violation: str) -> None:
         if violation not in self.violations and len(self.violations) < MAX_VIOLATIONS:
@@ -423,6 +425,18 @@ def _name_starts(root: exp.Expression) -> Set[int]:
     return {name.meta.get("start", -1) for name in root.find_all(exp.Identifier)}
 
 
+def _bare_aliases(tokens: list, root: exp.Expression) -> List[str]:
+    """The names given to a value without AS."""
+    after_as = {
+        token.start for before, token in zip(tokens, tokens[1:], strict=False)
+        if before.token_type == TokenType.ALIAS
+    }
+    return [
+        alias.alias for alias in root.find_all(exp.Alias)
+        if alias.args["alias"].meta.get("start", -1) not in after_as
+    ]
+
+
 def _check_nothing_is_lost(found: Analysis, tokens: list, root: exp.Expression, dialect: str) -> None:
     """Refuse a query of which sqlglot left something out or added
     something. It mends text that is not SQL: it reads ``x..accounts`` and
@@ -527,6 +541,7 @@ def analyse(sql: str, dialect: str) -> Analysis:
         _check_nothing_is_lost(found, tokens, root, dialect)
         if dialect == "postgres":
             _check_types(found, tokens, root)
+        found.bare_aliases = _bare_aliases(tokens, root)
         found.tree = root
     except UnreadableSQL as error:
         found.refuse(error.violation)
@@ -648,17 +663,24 @@ def _row_reads(name: str, qualifier: str, tables: Set[str]) -> Iterator[str]:
 
 
 def restricted_column_violations(
-    root: exp.Expression, restricted: Iterable[str], dialect: str
+    query: Analysis, restricted: Iterable[str], dialect: str
 ) -> List[str]:
-    """Each way the query reads a restricted column, or could without
-    naming it."""
+    """Each way the query, one that has a tree, reads a restricted column,
+    or could without naming it."""
     refused: Set[str] = set()
     for name in restricted:
         refused |= spellings(name)
     found = Analysis()
-    for name, _ in _named_columns(root):
+    for name, _ in _named_columns(query.tree):
         if spellings(name) & refused:
             found.refuse(f"Restricted column access: {name[:_MAX_LABEL]}")
-    for read in _unnamed_reads(root, dialect):
+    for name in query.bare_aliases:
+        # MariaDB reads SELECT SQL_CACHE ssn as the column ssn. Which words do
+        # that differs by version, so AS has to show that it is an alias.
+        if spellings(name) & refused:
+            found.refuse(
+                f"Restricted columns cannot be ruled out: {name[:_MAX_LABEL]} is an alias without AS"
+            )
+    for read in _unnamed_reads(query.tree, dialect):
         found.refuse(f"Restricted columns cannot be ruled out: {read}")
     return found.violations

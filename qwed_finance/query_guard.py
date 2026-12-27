@@ -65,8 +65,9 @@ _NO_PARAMETER = (
 
 def _names(names: Iterable[str], what: str) -> List[str]:
     """*names* as a list. A bare string would be read as its letters."""
-    if isinstance(names, (str, bytes)):
-        raise ValueError(f"{what} must be a set or list of names, not one string")
+    if names is None or isinstance(names, (str, bytes)):
+        given = "None" if names is None else "one string"
+        raise ValueError(f"{what} must be a set or list of names, not {given}")
     return list(names)
 
 
@@ -236,7 +237,7 @@ class QueryGuard:
         if found.tree is None or not restricted:
             return self._result(found)
         return self._result(
-            found, restricted_column_violations(found.tree, restricted, self.dialect)
+            found, restricted_column_violations(found, restricted, self.dialect)
         )
 
     # ==================== SQL Injection Prevention ====================

@@ -28,7 +28,8 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
     table instead of all of them.
   - *Restricted columns:* `SELECT *`, a whole row (`SELECT t FROM t`,
     `t.to_json`), `NATURAL JOIN`, `USING (ssn)`, renamed columns and a path
-    into a JSON value are refused.
+    into a JSON value are refused. So is a restricted name used as an alias
+    without `AS`: MariaDB reads `SELECT SQL_CACHE ssn` as the column.
   - *Injection:* `verify_no_injection` checks that the input is in the
     query and stays inside one string or number. There is no list of
     patterns to get around. A query with a parameter is not enough, since
@@ -37,7 +38,8 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
   - `sanitize_query` returns a safe query unchanged and refuses an unsafe
     one. It no longer rewrites it and reports the result as safe.
   - Text that databases split in different ways (a backslash, `--` without
-    a space, nested comments, prefixed or dollar-quoted strings) and text
+    a space, nested comments, prefixed or dollar-quoted strings, a number
+    glued to a word as in `1e1FROM users`) and text
     that the parser mends, such as `users..accounts`, are refused.
 - **The GitHub Action's scan modes no longer pass rows they did not verify
   (#101).** `scan-npv`, `scan-bonds`, `scan-fx` and `scan-risk` counted
@@ -155,6 +157,8 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
   `verify_no_injection` for a value sent as a query parameter.
   `allowed_tables` and `restricted_columns` given as one string raise
   `ValueError`, and so does a name in them that needs quotes and has none.
+  `CrossGuard.verify_query_with_pii_protection` raises it for
+  `allowed_tables=None` too.
 - QueryGuard takes a `dialect`: `"postgres"` (default), `"mysql"` (also
   MariaDB) or `"sqlite"`; `CrossGuard` takes `sql_dialect`. Other databases
   are not supported.
