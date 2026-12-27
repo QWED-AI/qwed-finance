@@ -15,6 +15,7 @@ from typing import Iterable, Iterator, List, Optional, Set, Tuple
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import ParseError
 from sqlglot.tokens import TokenType
 
 from . import _sql_functions as known
@@ -34,7 +35,6 @@ _MAX_LABEL = 60
 # PostgreSQL cuts a longer name to this many bytes, so it names another object.
 _POSTGRES_NAME_BYTES = 63
 
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _WORD = re.compile(r"\w+", re.UNICODE)
 _NAME_PART = re.compile(r'\s*(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|([^."`]+))\s*(\.|$)')
 
@@ -466,6 +466,24 @@ def _refuse_stacked(found: Analysis, sql: str, dialect: str) -> None:
     found.query_type = "MULTIPLE"
 
 
+def _parse_problem(error: ParseError) -> str:
+    """What sqlglot could not parse, and where."""
+    first = error.errors[0] if error.errors else {}
+    problem = first.get("description") or "the query could not be read"
+    if not first.get("line"):
+        return problem
+    return f"{problem} (line {first['line']}, column {first.get('col')})"
+
+
+def _name_bracketed_mutations(found: Analysis, sql: str, dialect: str) -> None:
+    """Name each statement in brackets that writes, in a query that did not
+    parse: ``SELECT * FROM (DELETE FROM users)``. Only adds detail."""
+    tokens = sqlglot.tokenize(sql, read=dialect)
+    for before, token in zip(tokens, tokens[1:], strict=False):
+        if before.token_type == TokenType.L_PAREN and token.text.upper() in known.MUTATIONS.values():
+            found.refuse(f"Mutation detected: {token.text.upper()} in brackets")
+
+
 def analyse(sql: str, dialect: str) -> Analysis:
     """Read *sql* as *dialect* does and list everything in it that is not
     known to be read-only. Never raises for what the query contains."""
@@ -495,8 +513,11 @@ def analyse(sql: str, dialect: str) -> Analysis:
         found.tree = root
     except UnreadableSQL as error:
         found.refuse(error.violation)
-    except Exception as error:  # A query that cannot be read is refused.
-        found.refuse(f"SQL parse error: {_ANSI.sub('', str(error))[:300]}")
+    except ParseError as error:
+        found.refuse(f"SQL parse error: {_parse_problem(error)}")
+        _name_bracketed_mutations(found, text, dialect)
+    except Exception:  # A query that cannot be read is refused.
+        found.refuse("SQL parse error: the query could not be read")
     return found
 
 

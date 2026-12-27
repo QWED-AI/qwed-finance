@@ -10,6 +10,7 @@ import sqlite3
 
 import pytest
 from sqlglot import exp
+from sqlglot.errors import ParseError
 
 from _sql_samples import CALLS, query
 from qwed_finance import CrossGuard, QueryGuard
@@ -557,6 +558,23 @@ def test_keywords_are_names_only_where_the_database_takes_them():
     assert _tables("SELECT a.desc, a.limit, id AS end, \"order\" FROM accounts a").violations == []
     assert "The keyword END is used as a name" in str(_tables("SELECT end FROM accounts").violations)
     assert _tables("SELECT id FROM only").safe is False
+
+
+def test_parse_errors_say_where(monkeypatch):
+    where = _tables("SELECT id\nFROM accounts WHERE (").violations[0]
+    assert where.startswith("SQL parse error: ")
+    assert "line 2" in where
+    assert "accounts" not in where
+    assert _sql_analysis._parse_problem(ParseError("x")) == "the query could not be read"
+    assert _sql_analysis._parse_problem(ParseError("x", [{"description": "Odd"}])) == "Odd"
+    written = _tables("SELECT id FROM (delete FROM accounts)").violations
+    assert "Mutation detected: DELETE in brackets" in written
+
+    def too_deep(*_, **__):
+        raise RecursionError("internal detail")
+
+    monkeypatch.setattr(_sql_analysis.sqlglot, "parse", too_deep)
+    assert _tables(PLAIN).violations == ["SQL parse error: the query could not be read"]
 
 
 def test_names_that_are_not_names():
