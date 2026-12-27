@@ -415,11 +415,7 @@ def test_restricted_columns_are_refused_wherever_named(sql):
     "SELECT q.* FROM ((SELECT id FROM accounts) q JOIN users ON true)",
     "WITH q AS (SELECT id FROM accounts) SELECT (SELECT q.* FROM users) FROM q",
     "SELECT * FROM (accounts JOIN users ON true)",
-    # SQLite reads q.* from the q in the brackets too.
-    "SELECT q.* FROM (users u JOIN accounts q ON true), (SELECT id FROM users) q",
-    "SELECT q.* FROM (accounts q), (SELECT id FROM users) q", "SELECT q.* FROM (SELECT id FROM users) q, (accounts q)",
-    "SELECT q.* FROM (SELECT id FROM users) q JOIN ((users u JOIN accounts q ON true) JOIN users w ON true) ON true",
-    "SELECT q.*", "SELECT q.* FROM (SELECT id FROM users) q, accounts q", "WITH q AS (SELECT id FROM users) SELECT q.* FROM q, (accounts q)",
+    "SELECT q.*",
     "SELECT t FROM accounts t", "SELECT accounts FROM accounts", "SELECT T FROM accounts t", "SELECT (t) FROM accounts t",
     "SELECT COALESCE(t, t) FROM accounts t", "SELECT CAST(t AS text) FROM accounts t", "SELECT MAX(t) FROM accounts t",
     "SELECT q FROM (accounts JOIN users ON true) q", "SELECT row_to_json(t) FROM accounts t",
@@ -446,6 +442,25 @@ def test_reads_that_could_reach_a_restricted_column_are_refused(sql):
 ])
 def test_reads_that_cannot_reach_a_restricted_column_pass(sql):
     assert _columns(sql).violations == []
+
+
+# SQLite reads q.* from a q in the brackets too, so some of these return the
+# ssn there. test_sqlite_reads_no_more_than_was_allowed runs them.
+BRACKETED_STARS = [
+    "SELECT q.* FROM (users u JOIN accounts q ON true), (SELECT id FROM users) q",
+    "SELECT q.* FROM (accounts q), (SELECT id FROM users) q",
+    "SELECT q.* FROM (SELECT id FROM users) q, (accounts q)",
+    "SELECT q.* FROM (SELECT id FROM users) q JOIN ((users u JOIN accounts q ON true) JOIN users w ON true) ON true",
+    "SELECT q.* FROM (SELECT id FROM users) q, accounts q",
+    "WITH q AS (SELECT id FROM users) SELECT q.* FROM q, (accounts q)",
+]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize("sql", BRACKETED_STARS)
+def test_a_star_beside_a_join_in_brackets_is_refused(sql, dialect):
+    assert _columns(sql, dialect=dialect).safe is False
+    assert _columns(sql.replace("q.*", "q.id"), dialect=dialect).violations == []
 
 
 def test_whole_rows_are_a_postgres_form():
@@ -691,6 +706,7 @@ def test_names_that_are_not_names():
     "SELECT * FROM accounts", "SELECT id IN pins FROM accounts", "SELECT id FROM accounts NATURAL JOIN users",
     "SELECT id FROM accounts WHERE id IN (SELECT id FROM users)", "WITH users AS (SELECT 1 AS id) SELECT id FROM users",
     "SELECT accounts.id FROM accounts JOIN users USING (ssn)", "SELECT [ssn] FROM accounts", "SELECT `ssn` FROM accounts",
+    *BRACKETED_STARS,
 ])
 def test_sqlite_reads_no_more_than_was_allowed(sql):
     reads = set()
