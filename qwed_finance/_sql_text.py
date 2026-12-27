@@ -48,8 +48,8 @@ EXECUTABLE_COMMENT_VIOLATION = (
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)")
 # A digit that starts a word, unless a whole number starts there: 1, 1.5,
-# 1e+5 or 0x1F.
-_NUMBER = r"(?:\d+(?:[eE][+-]?\d+)?|0[xX][0-9a-fA-F]+)(?!\w)(?!\.[^\W\d])"
+# 1e+5, 1.e5 or 0x1F.
+_NUMBER = r"(?:\d+(?:\.?[eE][+-]?\d+)?|0[xX][0-9a-fA-F]+)(?!\w)(?!\.[^\W\d])"
 _GLUED_NUMBER = re.compile(rf"(?<!\w)(?!{_NUMBER})\d")
 _WHITESPACE = " \t\r\n"
 _NAME_QUOTES = {"postgres": '"', "mysql": "`", "sqlite": '"`'}

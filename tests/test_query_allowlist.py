@@ -652,7 +652,7 @@ def test_ambiguous_text_is_refused(sql, dialect):
 
 @pytest.mark.parametrize("dialect", DIALECTS)
 @pytest.mark.parametrize("number", [
-    "1e1", "1E1", "1e+1", "1e-1", "0e0", "1.5", "1.", "1.e1", ".5", "1", "0x1", "0xAB", "0b1", "1_0", "t.1e1", "$1", "-1e1",
+    "1e1", "1E1", "1e+1", "1e-1", "0e0", "1.5", "1.", "1.e1", "1.e+1", "1.e-1", "1.E1", "1.5e1", ".5", "1", "0x1", "0xAB", "0b1", "1_0", "t.1e1", "$1", "-1e1",
 ])
 def test_a_number_glued_to_a_word_is_refused(number, dialect):
     """MySQL reads 1e1FROM users as 1e1 FROM users, sqlglot as a name."""
@@ -667,7 +667,9 @@ def test_a_number_glued_to_a_word_is_refused(number, dialect):
 
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_numbers_that_end_before_the_next_word_pass(dialect):
-    for number in ("1", "1.5", "1e1", "1e+1", "1E-1", "10*2", "(1)", "1/**/"):
+    for number in (
+        "1", "1.", "1.5", "1e1", "1e+1", "1E-1", "1.e3", "1.e+3", "1.E-3", "1.5e3", "10*2", "(1)", "1/**/",
+    ):
         assert _tables(f"SELECT id, {number} FROM accounts", dialect=dialect).safe is True
     assert _tables("SELECT t1.id2 FROM accounts t1 WHERE t1.id2=1", dialect=dialect).safe is True
 
