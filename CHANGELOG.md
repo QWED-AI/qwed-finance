@@ -10,6 +10,32 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
 
 ### Security
 
+- **QueryGuard admits only what it knows to be read-only (#49, #50, #51,
+  #52, #53, #54, #55, #56, #57, #109, #47 item 1).** It used to look for
+  known dangerous keywords, statements and patterns, so whatever was not on
+  a list passed as `safe=True`. Now a query must be one `SELECT` built from
+  listed parts, and anything else is a violation:
+  - *Statements:* `COPY`, `LOAD`, `SET`, `CALL`, `PRAGMA`, `ATTACH`,
+    `EXPLAIN ANALYZE`, `SELECT INTO` and `FOR UPDATE` are refused, with or
+    without comments between the words, and so is a second statement.
+  - *Functions:* one that is not on the list for the database is refused
+    (`pg_read_file`, `dblink_exec`, `setval`, `LOAD_FILE`, or your own), as
+    is a function used as a table.
+  - *Tables:* a name must match in full. `secret.accounts` and
+    `"ACCOUNTS"` are not `accounts`. The name of a CTE is not a table, and
+    hides one only where SQL says it does. An empty allow-list allows no
+    table instead of all of them.
+  - *Restricted columns:* `SELECT *`, a whole row (`SELECT t FROM t`,
+    `t.to_json`), `NATURAL JOIN`, `USING (ssn)`, renamed columns and a path
+    into a JSON value are refused.
+  - *Injection:* `verify_no_injection` checks that the input stays inside
+    one string or number, or that the query takes it as a parameter. There
+    is no list of patterns to get around.
+  - `sanitize_query` returns a safe query unchanged and refuses an unsafe
+    one. It no longer rewrites it and reports the result as safe.
+  - Text that databases split in different ways (a backslash, `--` without
+    a space, nested comments, prefixed or dollar-quoted strings) and text
+    that the parser mends, such as `users..accounts`, are refused.
 - **The GitHub Action's scan modes no longer pass rows they did not verify
   (#101).** `scan-npv`, `scan-bonds`, `scan-fx` and `scan-risk` counted
   every row that was not a confirmed mismatch as passed: a missing or
@@ -119,6 +145,17 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
 
 ### Changed
 
+- **Breaking: QueryGuard refuses queries it used to pass (see Security).**
+  To move: name the columns instead of `*` where columns are restricted,
+  list a table the way queries name it (`"public.accounts"`), and pass
+  `None`, not an empty set, for "all tables". `allowed_tables` and
+  `restricted_columns` given as one string raise `ValueError`.
+- QueryGuard takes a `dialect`: `"postgres"` (default), `"mysql"` (also
+  MariaDB) or `"sqlite"`; `CrossGuard` takes `sql_dialect`. Other databases
+  are not supported.
+- `WITH` queries pass `verify_table_access`, and words such as "delete"
+  inside a string are no longer a violation.
+- `sqlglot` 28 to 30 is required (was 20 or later).
 - **`AuditLog.export_json` returns a signed envelope object, not a bare
   array (breaking).** The export is now
   `{"schema": "qwed-finance/audit-log/v1", "alg": "HMAC-SHA256",

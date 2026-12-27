@@ -1,20 +1,36 @@
 """
 Query Guard - SQL safety verification using AST analysis
 Ensures LLM-generated SQL queries are read-only and access only allowed tables
+
+The guard admits what it knows and refuses the rest: one SELECT built from
+statement parts, functions and data types listed in ``_sql_functions``.
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Set
 from enum import Enum
+from typing import Iterable, List, Optional, Set, Tuple, Union
 import re
+
+from sqlglot import exp
+
+from ._sql_analysis import (
+    Analysis,
+    analyse,
+    display_name,
+    parse_table_name,
+    resolve_dialect,
+    restricted_column_violations,
+    table_key,
+)
+from ._sql_text import STRING, split_sql, splits_a_quote_pair
 
 
 class QueryRisk(Enum):
     """Risk levels for SQL queries"""
-    SAFE = "safe"           # SELECT only, allowed tables
-    MEDIUM = "medium"       # SELECT with subqueries or joins
-    HIGH = "high"           # Mutation detected (UPDATE/DELETE)
-    CRITICAL = "critical"   # DROP/TRUNCATE detected
+    SAFE = "safe"           # One read-only SELECT, allowed tables
+    MEDIUM = "medium"       # The same, with joins or set operations
+    HIGH = "high"           # Refused
+    CRITICAL = "critical"   # DROP/TRUNCATE detected, or possible injection
 
 
 @dataclass
@@ -28,198 +44,112 @@ class QueryResult:
     sanitized_query: Optional[str] = None
 
 
+_NUMBER = re.compile(r"-?[0-9]{1,40}(?:\.[0-9]{1,40})?")
+_WORD = re.compile(r"\w+")
+_NOT_ONE_LITERAL = (
+    "Possible SQL injection: the user input is not confined to one string or "
+    "number in the query. Pass it as a query parameter"
+)
+_INPUT_NOT_FOUND = (
+    "Possible SQL injection: the user input is not in the query as given, and "
+    "the query has no parameter it could be passed in"
+)
+
+
+def _names(names: Iterable[str], what: str) -> List[str]:
+    """*names* as a list. A bare string would be read as its letters."""
+    if isinstance(names, (str, bytes)):
+        raise ValueError(f"{what} must be a set or list of names, not one string")
+    return list(names)
+
+
+def _column_name(entry: str) -> str:
+    """The column of a restricted-column entry. ``users.ssn`` restricts
+    ``ssn`` in every table, since the table a column belongs to is not
+    always written in a query."""
+    if not isinstance(entry, str):
+        raise ValueError(f"A restricted column must be a string, not {type(entry).__name__}")
+    return parse_table_name(entry)[-1][0]
+
+
 class QueryGuard:
     """
     Deterministic SQL safety verification using AST analysis.
     Prevents LLM-generated queries from mutating data or accessing restricted tables.
+
+    A query is safe only when all of it is known to be read-only. An unknown
+    statement, function, clause or data type is a violation.
     """
 
-    #: MySQL executes the body of /*! ... */ (and /*!NNNNN ... */)
-    #: comments, MariaDB also /*M! ... */, while the parser drops them as
-    #: ordinary comments. Any such comment makes the analysed AST differ
-    #: from the executed statement (GHSA-q8r4-6gpp-5fx2). Matched anywhere
-    #: in the text, including inside string literals: a false rejection is
-    #: preferred over an unanalysable query.
-    _EXECUTABLE_COMMENT_RE = re.compile(r"/\*[mM]?!")
-    _EXECUTABLE_COMMENT_VIOLATION = (
-        "Executable comment (/*! ... */) detected: its content is executed "
-        "by MySQL/MariaDB but invisible to analysis"
-    )
-
-    def __init__(self, allowed_tables: Optional[Set[str]] = None):
+    def __init__(self, allowed_tables: Optional[Set[str]] = None, dialect: str = "postgres"):
         """
         Initialize the Query Guard.
-        
+
         Args:
-            allowed_tables: Set of table names the AI is allowed to query.
-                           If None, all tables are allowed (only mutation check).
+            allowed_tables: Names of the tables the AI is allowed to query,
+                           written as in SQL: ``accounts`` is the table a
+                           query names without a schema, ``public.accounts``
+                           the one it names with it, and ``"Accounts"`` a
+                           case-sensitive name. If None, all tables are
+                           allowed (only the read-only check). If empty, none.
+            dialect: The database that will run the query: "postgres",
+                    "mysql" (also MariaDB) or "sqlite". Databases read the
+                    same text differently, so a verdict holds only for this one.
+
+        Raises:
+            ValueError: for an unsupported dialect or a name that is not one.
         """
+        self.dialect = resolve_dialect(dialect)
         self.allowed_tables = allowed_tables
-        self._sqlglot_available = self._check_sqlglot()
-        
-        # Dangerous SQL keywords that indicate mutations
-        self.mutation_keywords = {
-            "INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE",
-            "ALTER", "CREATE", "REPLACE", "MERGE", "UPSERT"
-        }
-        
-        # Keywords that require extra scrutiny
-        self.warning_keywords = {
-            "GRANT", "REVOKE", "EXECUTE", "CALL", "EXEC"
-        }
-    
-    def _check_sqlglot(self) -> bool:
-        """Check if SQLGlot is available"""
-        try:
-            import sqlglot
-            return True
-        except ImportError:
-            return False
-    
-    # ==================== Read-Only Safety ====================
-    
-    def verify_readonly_safety(self, sql_query: str) -> QueryResult:
-        """
-        Verify that a SQL query is read-only (no mutations).
-        
-        Args:
-            sql_query: The SQL query to validate
-            
-        Returns:
-            QueryResult with safety status
-        """
-        violations = []
-        query_type = "UNKNOWN"
-        tables = []
-        
-        # Normalize query
-        sql_upper = sql_query.upper().strip()
+        self._allowed_keys(allowed_tables)  # Report a wrong name now.
 
-        # Executable comments are run by MySQL/MariaDB but dropped by the
-        # parser: table, column and mutation checks below cannot see them.
-        if self._EXECUTABLE_COMMENT_RE.search(sql_query):
-            violations.append(self._EXECUTABLE_COMMENT_VIOLATION)
+    # ==================== Results ====================
 
-        # Quick check for mutation keywords
-        for keyword in self.mutation_keywords:
-            if keyword in sql_upper.split():
-                violations.append(f"Mutation detected: {keyword} statement")
-        
-        for keyword in self.warning_keywords:
-            if keyword in sql_upper.split():
-                violations.append(f"Dangerous operation: {keyword}")
-        
-        # Use SQLGlot for proper AST analysis if available
-        if self._sqlglot_available:
-            ast_result = self._analyze_with_sqlglot(sql_query)
-            query_type = ast_result["query_type"]
-            tables = ast_result["tables"]
-            # The keyword scan and the AST report a top-level mutation in the
-            # same words ("Mutation detected: DELETE statement"); keep one.
-            # Only matches against the keyword scan are dropped, so separate
-            # AST findings (two mutating subqueries) all stay.
-            from_keywords = set(violations)
-            violations.extend(v for v in ast_result["violations"] if v not in from_keywords)
-        else:
-            # Fallback: basic parsing
-            query_type = self._detect_query_type(sql_upper)
-            tables = self._extract_tables_basic(sql_query)
-        
-        # Determine risk level
-        if any("DROP" in v or "TRUNCATE" in v for v in violations):
+    def _allowed_keys(self, allowed: Optional[Iterable[str]]) -> Optional[Set[Tuple[str, ...]]]:
+        if allowed is None:
+            return None
+        return {
+            table_key(parse_table_name(entry), self.dialect)
+            for entry in _names(allowed, "allowed_tables")
+        }
+
+    @staticmethod
+    def _result(found: Analysis, extra: Iterable[str] = ()) -> QueryResult:
+        """The result for *found*, with the violations in *extra* added."""
+        violations = found.violations + [v for v in extra if v not in found.violations]
+        if found.critical:
             risk = QueryRisk.CRITICAL
-        elif len(violations) > 0:
+        elif violations:
             risk = QueryRisk.HIGH
-        elif "JOIN" in sql_upper or "SUBQUERY" in query_type or "UNION" in sql_upper:
+        elif found.combines_sources:
             risk = QueryRisk.MEDIUM
         else:
             risk = QueryRisk.SAFE
-        
         return QueryResult(
-            safe=len(violations) == 0,
+            safe=not violations,
             risk_level=risk,
-            query_type=query_type,
-            tables_accessed=tables,
-            violations=violations
+            query_type=found.query_type,
+            tables_accessed=[display_name(table) for table in found.tables],
+            violations=violations,
         )
-    
-    def _analyze_with_sqlglot(self, sql_query: str) -> dict:
-        """Use SQLGlot for AST-based analysis"""
-        import sqlglot
-        from sqlglot import exp
-        
-        result = {
-            "query_type": "UNKNOWN",
-            "tables": [],
-            "violations": []
-        }
-        
-        try:
-            parsed = sqlglot.parse_one(sql_query)
-            
-            # Determine query type from AST
-            if isinstance(parsed, exp.Select):
-                result["query_type"] = "SELECT"
-            elif isinstance(parsed, exp.Insert):
-                result["query_type"] = "INSERT"
-                result["violations"].append("Mutation detected: INSERT statement")
-            elif isinstance(parsed, exp.Update):
-                result["query_type"] = "UPDATE"
-                result["violations"].append("Mutation detected: UPDATE statement")
-            elif isinstance(parsed, exp.Delete):
-                result["query_type"] = "DELETE"
-                result["violations"].append("Mutation detected: DELETE statement")
-            elif isinstance(parsed, exp.Drop):
-                result["query_type"] = "DROP"
-                result["violations"].append("CRITICAL: DROP statement detected!")
-            elif isinstance(parsed, exp.Create):
-                result["query_type"] = "CREATE"
-                result["violations"].append("DDL detected: CREATE statement")
-            
-            # Check for mutations in subqueries
-            for node in parsed.find_all(exp.Insert, exp.Update, exp.Delete, exp.Drop, exp.Create):
-                if node == parsed: continue # Already handled top-level
-                result["violations"].append(f"Mutation detected in subquery: {node.key} statement")
-            
-            # Extract table names
-            for table in parsed.find_all(exp.Table):
-                result["tables"].append(table.name)
-            
-        except Exception as e:
-            result["violations"].append(f"SQL parse error: {str(e)}")
-        
-        return result
-    
-    def _detect_query_type(self, sql_upper: str) -> str:
-        """Fallback query type detection"""
-        if sql_upper.startswith("SELECT"):
-            return "SELECT"
-        elif sql_upper.startswith("INSERT"):
-            return "INSERT"
-        elif sql_upper.startswith("UPDATE"):
-            return "UPDATE"
-        elif sql_upper.startswith("DELETE"):
-            return "DELETE"
-        elif sql_upper.startswith("DROP"):
-            return "DROP"
-        elif sql_upper.startswith("CREATE"):
-            return "CREATE"
-        return "UNKNOWN"
-    
-    def _extract_tables_basic(self, sql_query: str) -> List[str]:
-        """Basic table extraction without SQLGlot"""
-        import re
-        
-        # Find tables after FROM and JOIN
-        pattern = r'(?:FROM|JOIN)\s+([`"\']?[\w\.]+[`"\']?)'
-        matches = re.findall(pattern, sql_query, re.IGNORECASE)
-        
-        # Clean up quotes
-        tables = [m.strip('`"\'') for m in matches]
-        return list(set(tables))
-    
+
+    # ==================== Read-Only Safety ====================
+
+    def verify_readonly_safety(self, sql_query: str) -> QueryResult:
+        """
+        Verify that a SQL query is read-only: one SELECT, with nothing in it
+        that is not known to only read.
+
+        Args:
+            sql_query: The SQL query to validate
+
+        Returns:
+            QueryResult with safety status
+        """
+        return self._result(analyse(sql_query, self.dialect))
+
     # ==================== Table Access Control ====================
-    
+
     def verify_table_access(
         self,
         sql_query: str,
@@ -227,46 +157,31 @@ class QueryGuard:
     ) -> QueryResult:
         """
         Verify that a SQL query only accesses allowed tables.
-        
+
+        A table must match an allowed name in full: ``secret.accounts`` is
+        not ``accounts``. The name of a CTE is not a table.
+
         Args:
             sql_query: The SQL query to validate
-            allowed_tables: Set of allowed table names (overrides instance default)
-            
+            allowed_tables: Allowed table names (overrides the instance
+                           default unless None). An empty set allows none.
+
         Returns:
             QueryResult with access verification
         """
-        allowed = allowed_tables or self.allowed_tables
-        
-        # First check read-only safety
-        result = self.verify_readonly_safety(sql_query)
-        
-        # If no table restrictions, return the readonly result
-        if allowed is None:
-            return result
-        
-        # Check table access
-        violations = list(result.violations)  # Copy existing violations
-        
-        for table in result.tables_accessed:
-            table_lower = table.lower()
-            if table_lower not in {t.lower() for t in allowed}:
-                violations.append(f"Unauthorized table access: {table}")
-        
-        # Update risk level if table violations found
-        risk = result.risk_level
-        if any("Unauthorized" in v for v in violations):
-            risk = QueryRisk.HIGH if risk == QueryRisk.SAFE else risk
-        
-        return QueryResult(
-            safe=len(violations) == 0,
-            risk_level=risk,
-            query_type=result.query_type,
-            tables_accessed=result.tables_accessed,
-            violations=violations
+        allowed = self._allowed_keys(
+            self.allowed_tables if allowed_tables is None else allowed_tables
         )
-    
+        found = analyse(sql_query, self.dialect)
+        if allowed is None:
+            return self._result(found)
+        return self._result(found, [
+            f"Unauthorized table access: {display_name(table)}"
+            for table in found.tables if table_key(table, self.dialect) not in allowed
+        ])
+
     # ==================== Column Access Control ====================
-    
+
     def verify_column_access(
         self,
         sql_query: str,
@@ -274,164 +189,125 @@ class QueryGuard:
     ) -> QueryResult:
         """
         Verify that a SQL query doesn't access restricted columns (PII).
-        
+
+        A read that could reach a restricted column without naming it is a
+        violation too: ``*`` over a table, a whole row, NATURAL JOIN, and a
+        path into a JSON value. A JSON column read whole is not looked into:
+        restrict the column itself if it can hold restricted data.
+
         Args:
             sql_query: The SQL query to validate
-            restricted_columns: Set of column names that are restricted
-            
+            restricted_columns: Column names that are restricted, in every
+                table and whatever their case
+
         Returns:
             QueryResult with column access verification
         """
-        result = self.verify_readonly_safety(sql_query)
-        violations = list(result.violations)
-        
-        # Extract columns from query
-        columns = self._extract_columns(sql_query)
-        
-        for col in columns:
-            col_lower = col.lower()
-            if col_lower in {c.lower() for c in restricted_columns}:
-                violations.append(f"Restricted column access: {col}")
-        
-        risk = result.risk_level
-        if any("Restricted column" in v for v in violations):
-            risk = QueryRisk.HIGH
-        
-        return QueryResult(
-            safe=len(violations) == 0,
-            risk_level=risk,
-            query_type=result.query_type,
-            tables_accessed=result.tables_accessed,
-            violations=violations
+        restricted = [_column_name(entry) for entry in _names(restricted_columns, "restricted_columns")]
+        found = analyse(sql_query, self.dialect)
+        if found.tree is None or not restricted:
+            return self._result(found)
+        return self._result(
+            found, restricted_column_violations(found.tree, restricted, self.dialect)
         )
-    
-    def _extract_columns(self, sql_query: str) -> List[str]:
-        """Extract column names from SQL query"""
-        if self._sqlglot_available:
-            import sqlglot
-            from sqlglot import exp
-            
-            columns = []
-            try:
-                parsed = sqlglot.parse_one(sql_query)
-                for col in parsed.find_all(exp.Column):
-                    columns.append(col.name)
-            except:
-                pass
-            return columns
-        else:
-            # Fallback: basic SELECT column extraction
-            import re
-            match = re.search(r'SELECT\s+(.+?)\s+FROM', sql_query, re.IGNORECASE)
-            if match:
-                cols = match.group(1).split(',')
-                return [c.strip().split('.')[-1] for c in cols if c.strip() != '*']
-            return []
-    
+
     # ==================== SQL Injection Prevention ====================
-    
+
     def verify_no_injection(
         self,
         sql_query: str,
-        user_input: str
+        user_input: Union[str, int]
     ) -> QueryResult:
         """
         Verify that user input doesn't introduce SQL injection.
-        
+
+        Input that stays inside one string or number cannot change what the
+        query does, whatever words it holds. So the input must be found only
+        there, or the query must take it as a parameter. There is no list of
+        attack patterns to miss one.
+
         Args:
             sql_query: The full SQL query
-            user_input: The user-provided input that's in the query
-            
+            user_input: The user-provided input that's in the query, as the
+                user gave it
+
         Returns:
             QueryResult with injection check
         """
-        violations = []
-        
-        # Check for common injection patterns in user input
-        injection_patterns = [
-            r"'.*--",                    # Comment after quote
-            r"'.*;\s*(DROP|DELETE|UPDATE|INSERT)",  # Chained statements
-            r"'.*OR\s+['\d]+\s*=\s*['\d]+",    # OR 1=1 (quoted or numeric)
-            r"\bOR\s+\d+\s*=\s*\d+",           # OR 1=1 (numeric)
-            r"UNION\s+SELECT",           # UNION injection
-            r";\s*DROP\s+TABLE",         # DROP TABLE injection
-        ]
-        
-        import re
-        for pattern in injection_patterns:
-            if re.search(pattern, user_input, re.IGNORECASE):
-                violations.append(f"SQL injection pattern detected in user input")
-                break
-        # Check for multiple statements (statement stacking)
-        if ";" in user_input and len(user_input.split(";")) > 1:
-            violations.append("Multiple statements in user input (possible injection)")
-        
-        result = self.verify_readonly_safety(sql_query)
-        violations.extend(result.violations)
-        
-        risk = QueryRisk.CRITICAL if len(violations) > 0 else result.risk_level
-        
-        return QueryResult(
-            safe=len(violations) == 0,
-            risk_level=risk,
-            query_type=result.query_type,
-            tables_accessed=result.tables_accessed,
-            violations=violations
+        found = analyse(sql_query, self.dialect)
+        violation = self._injection_violation(sql_query, user_input, found)
+        result = self._result(found, [violation] if violation else [])
+        if not result.safe:
+            result.risk_level = QueryRisk.CRITICAL
+        return result
+
+    def _injection_violation(
+        self, sql_query: str, user_input: Union[str, int], found: Analysis
+    ) -> Optional[str]:
+        if isinstance(user_input, int) and not isinstance(user_input, bool):
+            user_input = str(user_input)
+        if not isinstance(user_input, str):
+            return f"The user input must be a string, not {type(user_input).__name__}"
+        text = user_input.strip()
+        if not text:
+            return None
+        if found.tree is None:
+            return _NOT_ONE_LITERAL
+        places = self._places(sql_query, text)
+        if not places:
+            has_parameter = any(found.tree.find_all(exp.Placeholder, exp.Parameter))
+            return None if has_parameter else _INPUT_NOT_FOUND
+        if _NUMBER.fullmatch(text) or self._inside_strings(sql_query, places):
+            return None
+        return _NOT_ONE_LITERAL
+
+    @staticmethod
+    def _places(sql_query: str, text: str) -> List[Tuple[int, int]]:
+        """Where *text* is in the query, as given or with its quotes doubled.
+        ASCII case is ignored. A plain word or number is looked for as a
+        whole word, so that "a" is not found in "balance"."""
+        places = []
+        for form in {text, text.replace("'", "''")}:
+            pattern = re.escape(form)
+            if _WORD.fullmatch(form) or _NUMBER.fullmatch(form):
+                pattern = rf"(?<!\w){pattern}(?!\w)"
+            # A lookahead, so overlapping places are all found.
+            for match in re.finditer(f"(?=({pattern}))", sql_query, re.IGNORECASE):
+                places.append(match.span(1))
+        return places
+
+    def _inside_strings(self, sql_query: str, places: List[Tuple[int, int]]) -> bool:
+        # Text that split_sql refuses has no tree, so it does not get here.
+        strings = [s for s in split_sql(sql_query, self.dialect) if s.kind == STRING]
+        return all(
+            any(
+                string.start < start and end < string.end
+                and not splits_a_quote_pair(sql_query, string, start, end)
+                for string in strings
+            )
+            for start, end in places
         )
-    
+
     # ==================== Query Sanitization ====================
-    
+
     def sanitize_query(self, sql_query: str) -> QueryResult:
         """
-        Attempt to sanitize a query by removing dangerous elements.
-        
+        Return a safe query unchanged in ``sanitized_query``.
+
+        An unsafe query is refused with its violations. It is not rewritten:
+        a query with its dangerous part removed is not the query that was
+        asked for, and nothing shows that the rest is harmless.
+
         Args:
             sql_query: The SQL query to sanitize
-            
+
         Returns:
-            QueryResult with sanitized query if possible
+            QueryResult, with the query if it is safe. The instance's
+            ``allowed_tables`` applies.
         """
-        result = self.verify_readonly_safety(sql_query)
-        
+        result = self.verify_table_access(sql_query)
         if result.safe:
-            return QueryResult(
-                safe=True,
-                risk_level=result.risk_level,
-                query_type=result.query_type,
-                tables_accessed=result.tables_accessed,
-                violations=[],
-                sanitized_query=sql_query  # No changes needed
-            )
-        
-        # If unsafe, try to extract just the SELECT part. Never "sanitize"
-        # an executable comment: whether the rewrite neutralizes it depends
-        # on the parser's comment formatting, not on any analysis.
-        if (
-            self._sqlglot_available
-            and result.query_type == "SELECT"
-            and self._EXECUTABLE_COMMENT_VIOLATION not in result.violations
-        ):
-            import sqlglot
-            try:
-                # Re-transpile to normalized form
-                sanitized = sqlglot.transpile(sql_query, pretty=True)[0]
-                return QueryResult(
-                    safe=True,
-                    risk_level=QueryRisk.SAFE,
-                    query_type="SELECT",
-                    tables_accessed=result.tables_accessed,
-                    violations=[],
-                    sanitized_query=sanitized
-                )
-            except:
-                pass
-        
-        # Cannot sanitize
-        return QueryResult(
-            safe=False,
-            risk_level=result.risk_level,
-            query_type=result.query_type,
-            tables_accessed=result.tables_accessed,
-            violations=result.violations + ["Could not sanitize query"],
-            sanitized_query=None
-        )
+            result.sanitized_query = sql_query
+        else:
+            result.violations.append("Could not sanitize query")
+        return result
