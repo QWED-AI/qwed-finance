@@ -36,7 +36,7 @@ _MAX_LABEL = 60
 _POSTGRES_NAME_BYTES = 63
 
 _WORD = re.compile(r"\w+", re.UNICODE)
-_NAME_PART = re.compile(r'\s*(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|([^."`]+))\s*(\.|$)')
+_NAME_PART = re.compile(r'\s*(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|(\w[\w$]*))\s*(\.|$)')
 
 NamePart = Tuple[str, bool]
 TableName = Tuple[NamePart, ...]
@@ -95,25 +95,24 @@ def display_name(table: TableName) -> str:
 
 def parse_table_name(entry: str) -> TableName:
     """An allow-list entry, written as in SQL: ``accounts``,
-    ``public.accounts`` or ``"Accounts"``."""
+    ``public.accounts`` or ``"Accounts"``. A name with a space or a sign
+    in it must be quoted, as in a query."""
     if not isinstance(entry, str):
         raise ValueError(f"A table name must be a string, not {type(entry).__name__}")
     parts: List[NamePart] = []
     at, more = 0, True
     while more:
         match = _NAME_PART.match(entry, at)
-        if match is None or not match.group(0).strip(" ."):
-            raise ValueError(f"Not a table name: {entry!r}")
+        if match is None:
+            raise ValueError(f"Not a name as written in SQL: {entry!r}. Quote one with other characters in it")
         double, backtick, plain = match.group(1), match.group(2), match.group(3)
         if plain is not None:
-            parts.append((plain.strip(), False))
+            parts.append((plain, False))
         elif double is not None:
             parts.append((double.replace('""', '"'), True))
         else:
             parts.append((backtick.replace("``", "`"), True))
         at, more = match.end(), match.group(4) == "."
-    if not all(name for name, _ in parts):
-        raise ValueError(f"Not a table name: {entry!r}")
     return tuple(parts)
 
 
@@ -343,7 +342,8 @@ def _check_nodes(found: Analysis, root: exp.Expression, dialect: str) -> None:
         pending.extend(_children(node))
     # One violation for each mutating subquery, not for each kind.
     for violation in set(deletes):
-        found.violations.extend([violation] * (min(deletes.count(violation), MAX_VIOLATIONS) - 1))
+        found.violations.extend([violation] * (deletes.count(violation) - 1))
+    del found.violations[MAX_VIOLATIONS:]
 
 
 def _add_table(found: Analysis, table: exp.Table) -> None:
@@ -540,6 +540,21 @@ def _reads_checked_query(source: Optional[exp.Expression], dialect: str) -> bool
     return isinstance(source, exp.Table) and _is_cte(source, dialect)
 
 
+def _starred_sources(select: exp.Select, item: exp.Expression) -> List[Optional[exp.Expression]]:
+    """What ``*`` reads in *select*: every source, or for ``q.*`` those that
+    go by the name q. ``[None]`` when that cannot be told."""
+    clause = _from_clause(select)
+    sources = [clause.this if clause is not None else None]
+    sources += [join.this for join in select.args.get("joins") or []]
+    if not isinstance(item, exp.Column):
+        return sources
+    if item.args.get("db"):
+        return [None]
+    wanted = spellings(item.table)
+    named = [s for s in sources if s is not None and spellings(s.alias_or_name) & wanted]
+    return named or [None]
+
+
 def _star_is_checked(star: exp.Star, dialect: str) -> bool:
     if _is_row_count(star):
         return True
@@ -547,10 +562,7 @@ def _star_is_checked(star: exp.Star, dialect: str) -> bool:
     select = item.parent
     if not isinstance(select, exp.Select):
         return False
-    clause = _from_clause(select)
-    sources = [clause.this if clause is not None else None]
-    sources += [join.this for join in select.args.get("joins") or []]
-    return all(_reads_checked_query(source, dialect) for source in sources)
+    return all(_reads_checked_query(source, dialect) for source in _starred_sources(select, item))
 
 
 def _table_names(root: exp.Expression, dialect: str) -> Set[str]:

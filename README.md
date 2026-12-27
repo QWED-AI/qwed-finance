@@ -218,7 +218,8 @@ The guard admits what it knows and refuses the rest:
   so is a read that could reach one unnamed: `SELECT *` from a table, a whole
   row, `NATURAL JOIN`, or a path into a JSON value. `COUNT(*)` is fine.
 - **User input** (`verify_no_injection`) must lie inside one string or be a
-  number, or the query must take it as a parameter.
+  number. If your application passes it separately, as a query parameter, say
+  so with `bound=True`: the query's text cannot show what is bound to a `?`.
 
 Set `dialect` to the database that runs the query: `"postgres"` (default),
 `"mysql"` (also MariaDB) or `"sqlite"`. Text that these databases read in
@@ -606,7 +607,7 @@ Yes! MessageGuard validates ISO 20022 XML messages (pacs.008, camt.053, pain.001
 <details>
 <summary><b>Can I use it to prevent SQL injection in AI agents?</b></summary>
 
-It helps. QueryGuard refuses a query in which the user's input is anything other than one string, one number or a parameter, and it admits only a read-only `SELECT` over the tables you allow. Pass user input as query parameters and give the database user read-only rights as well.
+It helps. QueryGuard refuses a query in which the user's input is anything other than one string or one number, unless you say it is bound as a parameter, and it admits only a read-only `SELECT` over the tables you allow. Pass user input as query parameters and give the database user read-only rights as well.
 </details>
 
 <details>

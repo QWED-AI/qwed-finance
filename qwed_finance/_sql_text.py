@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Iterator, List, Tuple
+from typing import Iterator, List, Set, Tuple
 
 MAX_SQL_CHARS = 20_000
 MAX_PAREN_DEPTH = 50
@@ -148,7 +148,7 @@ def _check_code(code: str, dialect: str) -> None:
     found = next((char for char in code if char in refused), None)
     if found:
         raise UnreadableSQL(f"Unexpected {found} outside a string")
-    if re.search(r"\$(?![0-9])", code) or re.search(r"[A-Za-z0-9_]\$", code):
+    if re.search(r"\$(?!\d)", code, re.ASCII) or re.search(r"\w\$", code):
         raise UnreadableSQL("$ is only supported in a numbered parameter such as $1")
 
 
@@ -205,14 +205,13 @@ def is_stacked(sql: str, segments: List[Segment]) -> bool:
     return False
 
 
-def splits_a_quote_pair(sql: str, string: Segment, start: int, end: int) -> bool:
-    """Whether ``sql[start:end]``, inside *string*, starts or ends in the
-    middle of a doubled quote."""
-    at = string.start + 1
-    while at < string.end - 1:
-        if sql[at] == "'":
-            if start == at + 1 or end == at + 1:
-                return True
-            at += 1
-        at += 1
-    return False
+def inside_quote_pairs(sql: str, strings: List[Segment]) -> Set[int]:
+    """Each index between the two quotes of a doubled quote in *strings*.
+    Text that starts or ends there holds half of an escaped quote."""
+    middles: Set[int] = set()
+    for string in strings:
+        at = sql.find("''", string.start + 1, string.end - 1)
+        while at >= 0:
+            middles.add(at + 1)
+            at = sql.find("''", at + 2, string.end - 1)
+    return middles

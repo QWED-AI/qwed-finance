@@ -28,9 +28,11 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
   - *Restricted columns:* `SELECT *`, a whole row (`SELECT t FROM t`,
     `t.to_json`), `NATURAL JOIN`, `USING (ssn)`, renamed columns and a path
     into a JSON value are refused.
-  - *Injection:* `verify_no_injection` checks that the input stays inside
-    one string or number, or that the query takes it as a parameter. There
-    is no list of patterns to get around.
+  - *Injection:* `verify_no_injection` checks that the input is in the
+    query and stays inside one string or number. There is no list of
+    patterns to get around. A query with a parameter is not enough, since
+    its text does not show what is bound: the caller says so with the new
+    `bound=True`.
   - `sanitize_query` returns a safe query unchanged and refuses an unsafe
     one. It no longer rewrites it and reports the result as safe.
   - Text that databases split in different ways (a backslash, `--` without
@@ -148,8 +150,10 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
 - **Breaking: QueryGuard refuses queries it used to pass (see Security).**
   To move: name the columns instead of `*` where columns are restricted,
   list a table the way queries name it (`"public.accounts"`), and pass
-  `None`, not an empty set, for "all tables". `allowed_tables` and
-  `restricted_columns` given as one string raise `ValueError`.
+  `None`, not an empty set, for "all tables". Pass `bound=True` to
+  `verify_no_injection` for a value sent as a query parameter.
+  `allowed_tables` and `restricted_columns` given as one string raise
+  `ValueError`, and so does a name in them that needs quotes and has none.
 - QueryGuard takes a `dialect`: `"postgres"` (default), `"mysql"` (also
   MariaDB) or `"sqlite"`; `CrossGuard` takes `sql_dialect`. Other databases
   are not supported.

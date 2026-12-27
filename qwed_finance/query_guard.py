@@ -8,7 +8,8 @@ statement parts, functions and data types listed in ``_sql_functions``.
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable, List, Optional, Set, Tuple, Union
+from bisect import bisect_right
+from typing import Iterable, List, Optional, Set, Tuple
 import re
 
 from sqlglot import exp
@@ -22,7 +23,7 @@ from ._sql_analysis import (
     restricted_column_violations,
     table_key,
 )
-from ._sql_text import STRING, split_sql, splits_a_quote_pair
+from ._sql_text import STRING, inside_quote_pairs, split_sql
 
 
 class QueryRisk(Enum):
@@ -44,15 +45,20 @@ class QueryResult:
     sanitized_query: Optional[str] = None
 
 
-_NUMBER = re.compile(r"-?[0-9]{1,40}(?:\.[0-9]{1,40})?")
+_NUMBER = re.compile(r"-?\d{1,40}(?:\.\d{1,40})?", re.ASCII)
+_TOO_LARGE = 10**40
 _WORD = re.compile(r"\w+")
 _NOT_ONE_LITERAL = (
     "Possible SQL injection: the user input is not confined to one string or "
     "number in the query. Pass it as a query parameter"
 )
 _INPUT_NOT_FOUND = (
-    "Possible SQL injection: the user input is not in the query as given, and "
-    "the query has no parameter it could be passed in"
+    "Possible SQL injection: the user input is not in the query as given. If "
+    "it is passed separately, as a query parameter, say so with bound=True"
+)
+_NO_PARAMETER = (
+    "Possible SQL injection: the user input is said to be bound, but the query "
+    "has no parameter it could be passed in"
 )
 
 
@@ -216,47 +222,63 @@ class QueryGuard:
     def verify_no_injection(
         self,
         sql_query: str,
-        user_input: Union[str, int]
+        user_input: str | int,
+        bound: bool = False
     ) -> QueryResult:
         """
         Verify that user input doesn't introduce SQL injection.
 
         Input that stays inside one string or number cannot change what the
-        query does, whatever words it holds. So the input must be found only
-        there, or the query must take it as a parameter. There is no list of
-        attack patterns to miss one.
+        query does, whatever words it holds. So the input must be found, and
+        only there. There is no list of attack patterns to miss one.
+
+        A query parameter is safer still, but the query's text cannot show
+        which value the application binds to it. Say so with ``bound``.
 
         Args:
             sql_query: The full SQL query
             user_input: The user-provided input that's in the query, as the
                 user gave it
+            bound: True if the application passes *user_input* to the
+                database separately, as the value of a parameter such as
+                ``?`` or ``%s``. The guard takes this on trust. It checks
+                only that the query has a parameter, and that an input of
+                more than one word is not written into the query as well.
 
         Returns:
             QueryResult with injection check
         """
         found = analyse(sql_query, self.dialect)
-        violation = self._injection_violation(sql_query, user_input, found)
+        violation = self._injection_violation(sql_query, user_input, bound, found)
         result = self._result(found, [violation] if violation else [])
         if not result.safe:
             result.risk_level = QueryRisk.CRITICAL
         return result
 
     def _injection_violation(
-        self, sql_query: str, user_input: Union[str, int], found: Analysis
+        self, sql_query: str, user_input: str | int, bound: bool, found: Analysis
     ) -> Optional[str]:
-        if isinstance(user_input, int) and not isinstance(user_input, bool):
-            user_input = str(user_input)
-        if not isinstance(user_input, str):
+        if isinstance(user_input, bool) or not isinstance(user_input, (str, int)):
             return f"The user input must be a string, not {type(user_input).__name__}"
-        text = user_input.strip()
+        if isinstance(user_input, int) and abs(user_input) >= _TOO_LARGE:
+            return "The user input is a number of more than 40 digits"
+        text = str(user_input).strip()
         if not text:
             return None
         if found.tree is None:
             return _NOT_ONE_LITERAL
+        if bound and not any(found.tree.find_all(exp.Placeholder, exp.Parameter)):
+            return _NO_PARAMETER
+        if bound and (_WORD.fullmatch(text) or _NUMBER.fullmatch(text)):
+            # A bound value such as "id" can also be the name of a column.
+            return None
+        return self._place_violation(sql_query, text, bound)
+
+    def _place_violation(self, sql_query: str, text: str, bound: bool) -> Optional[str]:
+        """What is wrong with where *text* is written in the query."""
         places = self._places(sql_query, text)
         if not places:
-            has_parameter = any(found.tree.find_all(exp.Placeholder, exp.Parameter))
-            return None if has_parameter else _INPUT_NOT_FOUND
+            return None if bound else _INPUT_NOT_FOUND
         if _NUMBER.fullmatch(text) or self._inside_strings(sql_query, places):
             return None
         return _NOT_ONE_LITERAL
@@ -279,14 +301,14 @@ class QueryGuard:
     def _inside_strings(self, sql_query: str, places: List[Tuple[int, int]]) -> bool:
         # Text that split_sql refuses has no tree, so it does not get here.
         strings = [s for s in split_sql(sql_query, self.dialect) if s.kind == STRING]
-        return all(
-            any(
-                string.start < start and end < string.end
-                and not splits_a_quote_pair(sql_query, string, start, end)
-                for string in strings
-            )
-            for start, end in places
-        )
+        starts = [string.start for string in strings]
+        broken = inside_quote_pairs(sql_query, strings)
+        for start, end in places:
+            # The last string that starts before the place.
+            at = bisect_right(starts, start - 1) - 1
+            if at < 0 or end >= strings[at].end or start in broken or end in broken:
+                return False
+        return True
 
     # ==================== Query Sanitization ====================
 

@@ -14,7 +14,7 @@ from sqlglot.errors import ParseError
 
 from _sql_samples import CALLS, query
 from qwed_finance import CrossGuard, QueryGuard
-from qwed_finance import _sql_analysis, _sql_text
+from qwed_finance import _sql_analysis, _sql_text, query_guard
 from qwed_finance._sql_functions import FUNCTIONS
 from qwed_finance.query_guard import QueryRisk
 
@@ -291,6 +291,9 @@ def test_other_tables_are_refused(sql):
     ('SELECT id FROM "Accounts"', '"Accounts"'),
     ('SELECT id FROM "accounts"', "ACCOUNTS"),
     ('SELECT id FROM "a.b"', '"a.b"'),
+    ('SELECT id FROM "my table"', '"my table"'),
+    ("SELECT id FROM größe", "größe"),
+    ("SELECT id FROM public.accounts", " public . accounts "),
     ('SELECT id FROM "a""b"', '"a""b"'),
 ])
 def test_allowed_names_are_written_as_in_sql(sql, allowed):
@@ -358,7 +361,7 @@ def test_in_followed_by_a_table_is_refused(sql):
     assert _tables(sql, dialect="sqlite").safe is False
 
 
-@pytest.mark.parametrize("bad", ["accounts", b"accounts", ["a..b"], [""], [" "], [None], [1], ["a."], ['"a'], [".a"], ["\t.a"]])
+@pytest.mark.parametrize("bad", ["accounts", b"accounts", ["a..b"], [""], [" "], [None], [1], ["a."], ['"a'], [".a"], ["\t.a"], ["accounts; DROP"], ["my table"], ["a-b"], ["a b.c"]])
 def test_a_wrong_allow_list_is_an_error(bad):
     with pytest.raises(ValueError):
         QueryGuard(bad)
@@ -386,7 +389,12 @@ def test_restricted_columns_are_refused_wherever_named(sql):
     "SELECT id, * FROM accounts", "SELECT COUNT(t.*) FROM accounts t", "SELECT COUNT(DISTINCT *) FROM accounts",
     "SELECT q.* FROM (SELECT * FROM accounts) q", "SELECT id FROM (SELECT * FROM accounts) q",
     "WITH q AS (SELECT * FROM accounts) SELECT id FROM q", "SELECT id FROM accounts UNION SELECT * FROM users",
-    "SELECT * FROM (SELECT id FROM accounts) q JOIN accounts ON true", "SELECT * FROM (accounts JOIN users ON true)",
+    "SELECT * FROM (SELECT id FROM accounts) q JOIN accounts ON true",
+    "SELECT u.* FROM (SELECT id FROM accounts) q JOIN users u ON true", "SELECT x.* FROM (SELECT id FROM accounts) q",
+    "WITH q AS (SELECT id FROM accounts) SELECT public.q.* FROM q, public.q", 'SELECT "Q".* FROM (SELECT 1) "Q", accounts q',
+    "SELECT q.* FROM ((SELECT id FROM accounts) q JOIN users ON true)",
+    "WITH q AS (SELECT id FROM accounts) SELECT (SELECT q.* FROM users) FROM q",
+    "SELECT * FROM (accounts JOIN users ON true)",
     "SELECT t FROM accounts t", "SELECT accounts FROM accounts", "SELECT T FROM accounts t", "SELECT (t) FROM accounts t",
     "SELECT COALESCE(t, t) FROM accounts t", "SELECT CAST(t AS text) FROM accounts t", "SELECT MAX(t) FROM accounts t",
     "SELECT q FROM (accounts JOIN users ON true) q", "SELECT row_to_json(t) FROM accounts t",
@@ -405,6 +413,8 @@ def test_reads_that_could_reach_a_restricted_column_are_refused(sql):
     "SELECT id, ssn_hash FROM accounts", "SELECT COUNT(*) FROM accounts", "SELECT 'ssn' FROM accounts",
     "SELECT * FROM (SELECT id FROM accounts) q", "WITH q AS (SELECT id FROM accounts) SELECT * FROM q",
     "WITH q AS (SELECT id FROM accounts) SELECT q.*, r.* FROM q JOIN q r ON true",
+    "SELECT q.* FROM (SELECT id FROM accounts) q JOIN users u ON q.id = u.id",
+    "WITH q AS (SELECT id FROM accounts) SELECT u.id, q.* FROM users u, q",
     "SELECT q FROM (SELECT id FROM accounts) q", "SELECT x FROM (SELECT id FROM accounts) AS q(x)",
     "SELECT a.id FROM accounts a JOIN users b USING (id)", "SELECT id FROM accounts -- ssn",
     "SELECT \u0455sn FROM accounts",
@@ -469,10 +479,52 @@ def test_a_number_passes(text):
 
 
 @pytest.mark.parametrize("mark", ["?", "%s", "%(n)s", ":n", "$1"])
-def test_input_passed_as_a_parameter_passes(mark):
+def test_input_passed_as_a_parameter_passes_when_said_to_be_bound(mark):
     sql = f"SELECT balance FROM accounts WHERE owner = {mark}"
-    for text in ("' OR 1=1 --", "Alice", "a", "bal", ""):
-        assert QueryGuard().verify_no_injection(sql, text).safe is True
+    # "balance" and "select" are in the query too, but not from the input.
+    for text in ("' OR 1=1 --", "Alice", "a", "balance", "select", 5):
+        assert QueryGuard().verify_no_injection(sql, text, bound=True).safe is True
+        assert QueryGuard().verify_no_injection(sql, text).safe is False
+    assert QueryGuard().verify_no_injection(sql, "").safe is True
+
+
+@pytest.mark.parametrize("sql,text", [
+    # The query changed the spaces, so the text is not found; the ? in LIMIT
+    # is another value's.
+    ("SELECT id FROM accounts WHERE id = 1 OR 1 = 1 LIMIT ?", "1 OR 1=1"),
+    ("SELECT id FROM accounts WHERE id = 1/**/OR/**/1=1 LIMIT ?", "1 OR 1=1"),
+    ("SELECT id FROM accounts WHERE n = 'x' LIMIT ?", "y"),
+])
+def test_a_parameter_alone_does_not_vouch_for_the_input(sql, text):
+    assert QueryGuard().verify_no_injection(sql, text).safe is False
+
+
+def test_bound_is_not_a_way_around_the_check():
+    check = QueryGuard().verify_no_injection
+    # No parameter to bind it to, or written into the query as well.
+    assert check("SELECT id FROM accounts WHERE n = 'Alice'", "Alice", bound=True).safe is False
+    assert check("SELECT id FROM accounts WHERE id = 1 OR 1=1 LIMIT ?", "1 OR 1=1", bound=True).safe is False
+    # The rest of the query is still checked.
+    assert check("DELETE FROM accounts WHERE id = ?", "1", bound=True).safe is False
+    assert check("SELECT pg_sleep(?)", "1", bound=True).safe is False
+
+
+def test_number_size_limit():
+    check = QueryGuard().verify_no_injection
+    for number in (10**40 - 1, 1 - 10**40):
+        assert check(f"SELECT id FROM accounts WHERE n = {number}", number).safe is True
+    for number in (10**40, -(10**40), 10**5000):
+        assert "more than 40 digits" in str(check("SELECT id FROM accounts WHERE n = 1", number).violations)
+    assert check("not sql", 10**5000).safe is False
+
+
+def test_many_occurrences_are_checked_in_linear_time(monkeypatch):
+    calls = []
+    real = query_guard.inside_quote_pairs
+    monkeypatch.setattr(query_guard, "inside_quote_pairs", lambda *args: calls.append(1) or real(*args))
+    sql = "SELECT '" + "a '' " * 3000 + "'"
+    assert QueryGuard().verify_no_injection(sql, "a").safe is True
+    assert len(calls) == 1
 
 
 def test_input_that_was_changed_or_left_out_is_not_vouched_for():
@@ -485,7 +537,7 @@ def test_input_that_was_changed_or_left_out_is_not_vouched_for():
 
 @pytest.mark.parametrize("wrong", [None, b"x", ["x"], True, 1.5])
 def test_input_of_another_type_is_refused(wrong):
-    assert QueryGuard().verify_no_injection("SELECT id FROM accounts WHERE n = ?", wrong).safe is False
+    assert QueryGuard().verify_no_injection("SELECT id FROM accounts WHERE n = ?", wrong, bound=True).safe is False
 
 
 def test_input_in_half_of_a_doubled_quote_is_refused():
@@ -503,7 +555,7 @@ def test_input_in_half_of_a_doubled_quote_is_refused():
     "SELECT id FROM accounts --x", "SELECT id /* a /* b */ c */ FROM accounts", "SELECT id FROM accounts /* x",
     "SELECT id FROM accounts WHERE n = 'x", "SELECT E'a' FROM accounts", "SELECT U&'a' FROM accounts",
     "SELECT _utf8'a' FROM accounts", "SELECT x'00' FROM accounts", "SELECT $$a$$ FROM accounts",
-    "SELECT $a$ x $a$ FROM accounts", "SELECT id\x00 FROM accounts", "SELECT id\x0bFROM accounts",
+    "SELECT $a$ x $a$ FROM accounts", "SELECT é$1 FROM accounts", "SELECT id\x00 FROM accounts", "SELECT id\x0bFROM accounts",
     "SELECT id\x0cFROM accounts", "SELECT id FROM accounts -- a\rUNION SELECT 1", "SELECT\u00a0id FROM accounts",
     "SELECT id\u200b FROM accounts", "SELECT id\u2028FROM accounts", "SELECT id\u3000FROM accounts",
     "SELECT \uff08id\uff09 FROM accounts", "SELECT id FROM accounts\uff1b DROP TABLE x", "SELECT id \u00b2 FROM accounts",
@@ -551,7 +603,8 @@ def test_violations_are_capped():
     many = "SELECT " + ", ".join(f"f{i}()" for i in range(100))
     assert len(_tables(many).violations) <= _sql_analysis.MAX_VIOLATIONS
     ctes = ", ".join(f"c{i} AS (DELETE FROM accounts)" for i in range(50))
-    assert len(_tables(f"WITH {ctes} SELECT 1").violations) <= 2 * _sql_analysis.MAX_VIOLATIONS
+    ctes += "".join(f", u{i} AS (UPDATE accounts SET id = 1)" for i in range(50))
+    assert len(_tables(f"WITH {ctes} SELECT 1").violations) <= _sql_analysis.MAX_VIOLATIONS
 
 
 def test_keywords_are_names_only_where_the_database_takes_them():
