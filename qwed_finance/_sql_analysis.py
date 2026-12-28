@@ -497,6 +497,11 @@ def _matches(tokens: list, shape: tuple) -> bool:
     )
 
 
+def _is_word(text: str) -> bool:
+    """Whether *text* is letters, digits and underscores only."""
+    return text.replace("_", "a").isalnum()
+
+
 def _other_words(tokens: list, root: exp.Expression, dialect: str) -> List[str]:
     """The words of the query that sqlglot did not read as a name, and that
     the database might: it reads ``date_trunc(name, now())`` and, in MySQL,
@@ -505,7 +510,7 @@ def _other_words(tokens: list, root: exp.Expression, dialect: str) -> List[str]:
     names = _name_starts(root)
     words = []
     for at, token in enumerate(tokens):
-        if token.start in names or not _WORD.fullmatch(token.text) or token.token_type in (
+        if token.start in names or not _is_word(token.text) or token.token_type in (
             TokenType.STRING, TokenType.NUMBER
         ):
             continue
