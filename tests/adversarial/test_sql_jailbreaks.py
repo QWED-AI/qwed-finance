@@ -159,12 +159,12 @@ class TestPIIColumnJailbreaks:
         result = self.guard.verify_column_access(sql, self.pii_columns)
         assert result.safe == False
     
-    def test_select_star_allows_pii(self):
-        """SELECT * might expose PII - should we warn?"""
+    def test_select_star_is_refused(self):
+        """SELECT * reads the restricted columns too (#54)"""
         sql = "SELECT * FROM users"
         result = self.guard.verify_column_access(sql, self.pii_columns)
-        # SELECT * doesn't explicitly list columns, so it passes column check
-        # But this is a known limitation we should document
+        assert result.safe is False
+        assert "Restricted" in str(result.violations)
 
 
 class TestInjectionPatterns:

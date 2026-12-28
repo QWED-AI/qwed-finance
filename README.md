@@ -184,13 +184,19 @@ iban_result = guard.verify_iban(
 ```python
 from qwed_finance import QueryGuard
 
-guard = QueryGuard(allowed_tables={"accounts", "transactions"})
+guard = QueryGuard(allowed_tables={"accounts", "transactions"}, dialect="postgres")
 
 # Verify query is read-only
 result = guard.verify_readonly_safety(
     sql_query="SELECT * FROM accounts WHERE balance > 10000"
 )
 # result.safe = True ✅
+
+# Verify it reads only the allowed tables
+result = guard.verify_table_access(
+    sql_query="SELECT id FROM secret.accounts"  # not the table "accounts"
+)
+# result.safe = False ❌
 
 # Block mutation attempts
 result = guard.verify_readonly_safety(
@@ -199,11 +205,42 @@ result = guard.verify_readonly_safety(
 # result.safe = False, result.risk_level = CRITICAL ❌
 ```
 
-**Prevents:**
-- DELETE, UPDATE, INSERT, DROP statements
-- Unauthorized table access
-- PII column exposure (SSN, passwords)
-- SQL injection patterns
+The guard admits what it knows and refuses the rest:
+
+- **One `SELECT`** (with joins, `WITH`, subqueries, `UNION`). Every other
+  statement, a second statement, `SELECT INTO` and `FOR UPDATE` are refused.
+- **Known functions only**, such as `SUM`, `LOWER` or `DATE_TRUNC`. An
+  unknown function is refused, because it could write, read a file or wait.
+- **Tables by full name.** `accounts` in the allow-list is not
+  `secret.accounts`; list `"public.accounts"` if queries name the schema. An
+  empty allow-list allows no table.
+- **Restricted columns** (`verify_column_access`). Naming one is refused, and
+  so is a read that could reach one unnamed: `SELECT *` from a table, a whole
+  row, `NATURAL JOIN`, a path into a JSON value, another name of the table's key
+  (`rowid` in SQLite, `_rowid` in MySQL), or a search of a whole SQLite full-text
+  table. `COUNT(*)` is fine. To use a restricted name as an alias, write `AS`:
+  `SELECT NULL AS ssn`. If the restricted name is also a word of SQL, such as
+  `date` or `text`, a query that uses the word in a way that may be the column is
+  refused.
+- **User input** (`verify_no_injection`) must lie inside one string or be a
+  number. If your application passes it separately, as a query parameter, say
+  so with `bound=True`: the query's text cannot show what is bound to a `?`.
+  Check every input: two that look harmless can change the query together.
+
+Set `dialect` to the database that runs the query: `"postgres"` (default),
+`"mysql"` (also MariaDB) or `"sqlite"`. Text that these databases read in
+different ways, such as a backslash in a string or a number glued to a word
+(`1e1FROM users`), is refused. For SQLite so is `::`: write `CAST(x AS TEXT)`.
+
+**Not covered:** how much a query costs to run, what a hint (`/*+ ... */`) asks
+of the server, functions that your database
+defines itself under the name of a built-in one (with `dialect="mysql"` on
+MariaDB, that includes `ANY_VALUE` and `GROUPING`, which only MySQL has built
+in), a function of your own that takes a whole row and is called as `t.func`,
+restricted data inside a JSON column that is read whole (restrict that
+column), and restricted data that a view or another table holds under a different
+column name (leave it off the allow-list, or restrict that name too). Give the
+database user read-only rights as well: the guard is one layer, not the only one.
 
 ### 6. Cross Guard (Multi-Layer Verification)
 **Combine multiple guards for comprehensive verification.**
@@ -222,7 +259,7 @@ result = guard.verify_swift_with_sanctions(
 
 # SQL + PII protection
 result = guard.verify_query_with_pii_protection(
-    sql_query="SELECT * FROM customers",
+    sql_query="SELECT id, name FROM customers",  # SELECT * would be refused
     allowed_tables=["customers", "orders"],
     pii_columns=["ssn", "password", "credit_card"]
 )
@@ -582,7 +619,7 @@ Yes! MessageGuard validates ISO 20022 XML messages (pacs.008, camt.053, pain.001
 <details>
 <summary><b>Can I use it to prevent SQL injection in AI agents?</b></summary>
 
-Yes! QueryGuard uses SQLGlot for AST-based analysis. It can block mutations, restrict table access, and prevent PII column exposure - all deterministically.
+It helps. QueryGuard refuses a query in which the user's input is anything other than one string or one number, unless you say it is bound as a parameter, and it admits only a read-only `SELECT` over the tables you allow. Pass user input as query parameters and give the database user read-only rights as well.
 </details>
 
 <details>

@@ -40,10 +40,15 @@ class CrossGuard:
     - Run SQL safety check AND verify query results against business rules
     """
     
-    def __init__(self):
+    def __init__(self, sql_dialect: str = "postgres"):
+        """
+        Args:
+            sql_dialect: The database that runs the queries given to
+                ``verify_query_with_pii_protection``; see ``QueryGuard``.
+        """
         self.compliance = ComplianceGuard()
         self.message = MessageGuard()
-        self.query = QueryGuard()
+        self.query = QueryGuard(dialect=sql_dialect)
         self.audit_log = AuditLog()
     
     #: Guard name stamped on sanctions-screening receipts.
@@ -801,12 +806,19 @@ class CrossGuard:
         
         Args:
             sql_query: SQL query to verify
-            allowed_tables: List of tables the AI can access
+            allowed_tables: List of tables the AI can access; an empty list
+                allows none
             pii_columns: List of PII columns that must be blocked
             
         Returns:
             CrossGuardResult
+
+        Raises:
+            ValueError: if allowed_tables or pii_columns is None or one string
         """
+        if allowed_tables is None:
+            # To QueryGuard, None means every table.
+            raise ValueError("allowed_tables must be a list of names, not None")
         violations = []
         guard_results = {}
         receipts = []
@@ -828,18 +840,18 @@ class CrossGuard:
             violations.extend(readonly_result.violations)
         
         # Step 2: Table access
-        table_result = self.query.verify_table_access(sql_query, set(allowed_tables))
+        table_result = self.query.verify_table_access(sql_query, allowed_tables)
         guard_results["QueryGuard.table_access"] = table_result.safe
         
         if not table_result.safe:
-            violations.extend([v for v in table_result.violations if "Unauthorized" in v])
+            violations.extend(v for v in table_result.violations if v not in violations)
         
         # Step 3: PII column protection
-        column_result = self.query.verify_column_access(sql_query, set(pii_columns))
+        column_result = self.query.verify_column_access(sql_query, pii_columns)
         guard_results["QueryGuard.pii_protection"] = column_result.safe
         
         if not column_result.safe:
-            violations.extend([v for v in column_result.violations if "Restricted" in v])
+            violations.extend(v for v in column_result.violations if v not in violations)
         
         passed = all(guard_results.values())
         

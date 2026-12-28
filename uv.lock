@@ -770,7 +770,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.1.0" },
-    { name = "sqlglot", specifier = ">=20.0.0" },
+    { name = "sqlglot", specifier = ">=28.0.0,<31" },
     { name = "sympy", specifier = ">=1.12" },
     { name = "z3-solver", specifier = ">=4.12.0" },
 ]

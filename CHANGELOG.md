@@ -10,6 +10,46 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
 
 ### Security
 
+- **QueryGuard admits only what it knows to be read-only (#49, #50, #51,
+  #52, #53, #54, #55, #56, #57, #109, #47 item 1).** It used to look for
+  known dangerous keywords, statements and patterns, so whatever was not on
+  a list passed as `safe=True`. Now a query must be one `SELECT` built from
+  listed parts, and anything else is a violation:
+  - *Statements:* `COPY`, `LOAD`, `SET`, `CALL`, `PRAGMA`, `ATTACH`,
+    `EXPLAIN ANALYZE`, `SELECT INTO` and `FOR UPDATE` are refused, with or
+    without comments between the words, and so is a second statement.
+  - *Functions:* one that is not on the list for the database is refused
+    (`pg_read_file`, `dblink_exec`, `setval`, `LOAD_FILE`, or your own), as
+    is a function used as a table. A PostgreSQL cast must name a type that
+    PostgreSQL has: `x::datetime` would be one that someone made there.
+  - *Tables:* a name must match in full. `secret.accounts` and
+    `"ACCOUNTS"` are not `accounts`. The name of a CTE is not a table, and
+    hides one only where SQL says it does. An empty allow-list allows no
+    table instead of all of them.
+  - *Restricted columns:* `SELECT *`, a whole row (`SELECT t FROM t`,
+    `t.to_json`), `NATURAL JOIN`, `USING (ssn)`, renamed columns and a path
+    into a JSON value are refused. A join in brackets counts as the tables
+    in it, also when a subquery comes first. A restricted name used as an
+    alias without `AS` is refused too: MariaDB reads `SELECT SQL_CACHE ssn` as the column.
+    So are the other names of a table's key (`rowid`, `oid` and `_rowid_` in
+    SQLite, `_rowid` in MySQL and MariaDB), which return `ssn` where it is the
+    key, and a search of a whole SQLite full-text table (`docs = 'word'`).
+    A restricted column with the name of an SQL word is seen where the parser
+    takes it for that word, as in `date_trunc(name, now())`.
+  - *Injection:* `verify_no_injection` checks that the input is in the
+    query and stays inside one string or number. There is no list of
+    patterns to get around. A query with a parameter is not enough, since
+    its text does not show what is bound: the caller says so with the new
+    `bound=True`.
+  - `sanitize_query` returns a safe query unchanged and refuses an unsafe
+    one. It no longer rewrites it and reports the result as safe.
+  - Text that databases split in different ways (a backslash, `--` without
+    a space, nested comments, prefixed or dollar-quoted strings, a number
+    glued to a word as in `1e1FROM users`) and text
+    that the parser mends, such as `users..accounts`, are refused. So are
+    `s.nextval` for MySQL, which moves a sequence on in MariaDB's Oracle mode,
+    and `::` for SQLite, which reads `$1::char('...')` as the name of one
+    parameter and what follows the first space as SQL.
 - **The GitHub Action's scan modes no longer pass rows they did not verify
   (#101).** `scan-npv`, `scan-bonds`, `scan-fx` and `scan-risk` counted
   every row that was not a confirmed mismatch as passed: a missing or
@@ -119,6 +159,21 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
 
 ### Changed
 
+- **Breaking: QueryGuard refuses queries it used to pass (see Security).**
+  To move: name the columns instead of `*` where columns are restricted,
+  list a table the way queries name it (`"public.accounts"`), and pass
+  `None`, not an empty set, for "all tables". Pass `bound=True` to
+  `verify_no_injection` for a value sent as a query parameter.
+  `allowed_tables` and `restricted_columns` given as one string raise
+  `ValueError`, and so does a name in them that needs quotes and has none.
+  `CrossGuard.verify_query_with_pii_protection` raises it for
+  `allowed_tables=None` too.
+- QueryGuard takes a `dialect`: `"postgres"` (default), `"mysql"` (also
+  MariaDB) or `"sqlite"`; `CrossGuard` takes `sql_dialect`. Other databases
+  are not supported.
+- `WITH` queries pass `verify_table_access`, and words such as "delete"
+  inside a string are no longer a violation.
+- `sqlglot` 28 to 30 is required (was 20 or later).
 - **`AuditLog.export_json` returns a signed envelope object, not a bare
   array (breaking).** The export is now
   `{"schema": "qwed-finance/audit-log/v1", "alg": "HMAC-SHA256",
