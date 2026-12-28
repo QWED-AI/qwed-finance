@@ -36,7 +36,7 @@ _MAX_LABEL = 60
 _POSTGRES_NAME_BYTES = 63
 
 _WORD = re.compile(r"\w+", re.UNICODE)
-_NAME_PART = re.compile(r'\s*(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|(\w[\w$]*))\s*(\.|$)')
+_NAME_PART = re.compile(r'"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|(\w[\w$]*)')
 
 NamePart = Tuple[str, bool]
 TableName = Tuple[NamePart, ...]
@@ -104,10 +104,12 @@ def parse_table_name(entry: str) -> TableName:
     if not isinstance(entry, str):
         raise ValueError(f"A table name must be a string, not {type(entry).__name__}")
     parts: List[NamePart] = []
-    at, more = 0, True
+    rest, more = entry.strip(), True
     while more:
-        match = _NAME_PART.match(entry, at)
-        if match is None:
+        match = _NAME_PART.match(rest)
+        rest = rest[match.end():].lstrip() if match else rest
+        more = rest.startswith(".")
+        if match is None or (rest and not more):
             raise ValueError(f"Not a name as written in SQL: {entry!r}. Quote one with other characters in it")
         double, backtick, plain = match.group(1), match.group(2), match.group(3)
         if plain is not None:
@@ -116,7 +118,7 @@ def parse_table_name(entry: str) -> TableName:
             parts.append((double.replace('""', '"'), True))
         else:
             parts.append((backtick.replace("``", "`"), True))
-        at, more = match.end(), match.group(4) == "."
+        rest = rest[1:].lstrip()
     return tuple(parts)
 
 
