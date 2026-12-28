@@ -135,6 +135,45 @@ def test_a_link_that_leaves_the_workspace_is_refused(
     assert_refused(path, monkeypatch, capsys)
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        " ../outside.csv",
+        "../outside.csv ",
+        "\t../outside.csv",
+        "../outside.csv\n",
+        "..\\outside.csv",
+        "../OUTSIDE.CSV",
+        "\uff0e\uff0e/outside.csv",  # full-width dots
+        "..\u2215outside.csv",  # a slash look-alike
+        "\u200b../outside.csv",  # a zero-width space first
+        "%2e%2e/outside.csv",
+        "....//outside.csv",
+        "~/outside.csv",
+        "file://{parent}/outside.csv",
+        "../" * 300 + "outside.csv",
+    ],
+)
+def test_an_odd_spelling_does_not_leave_the_workspace(path, workspace, monkeypatch):
+    """Some are refused and some are names that do not exist in the workspace."""
+    code, opened = scan(path.format(parent=workspace.parent.as_posix()), monkeypatch)
+    assert code == 1
+    assert [file for file in opened if workspace.resolve() not in file.parents] == []
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_without_github_workspace_the_current_folder_is_the_limit(
+    value, workspace, monkeypatch, capsys
+):
+    if value is None:
+        monkeypatch.delenv("GITHUB_WORKSPACE")
+    else:
+        monkeypatch.setenv("GITHUB_WORKSPACE", value)
+    assert_scanned("sub/rows.csv", workspace, monkeypatch, capsys)
+    assert_refused("../outside.csv", monkeypatch, capsys)
+
+
 def _calls(tree, name):
     """Calls to `name`, also as a method or through a module (io.open)."""
     return [
