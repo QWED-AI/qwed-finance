@@ -45,6 +45,8 @@ def workspace(tmp_path, monkeypatch):
     (tmp_path / "outside.json").write_text("[]")
     monkeypatch.chdir(root)
     monkeypatch.setenv("GITHUB_WORKSPACE", str(root))
+    for home in ("HOME", "USERPROFILE"):  # so that ~ is a folder scan() watches
+        monkeypatch.setenv(home, str(tmp_path))
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output.txt"))
     monkeypatch.setenv("INPUT_FAIL_ON_ERROR", "true")
     monkeypatch.setenv("INPUT_OUTPUT_FORMAT", "text")
@@ -52,8 +54,9 @@ def workspace(tmp_path, monkeypatch):
 
 
 def scan(data_file, monkeypatch):
-    """Run a scan; return its exit code and the test files it opened, with links
-    followed."""
+    """Run a scan; return its exit code and the files it opened, with links
+    followed: those in the test's folder, and the one data_file names, wherever
+    it is. Other files are left out, as Python opens modules of its own."""
     global _opened
     monkeypatch.setenv("INPUT_DATA_FILE", str(data_file))
     _opened = seen = []
@@ -65,8 +68,9 @@ def scan(data_file, monkeypatch):
     finally:
         _opened = None
     here = Path.cwd().resolve().parent
+    named = Path(data_file).resolve()
     files = [Path(name).resolve() for name in seen]
-    return code, [file for file in files if here in file.parents]
+    return code, [file for file in files if file == named or here in file.parents]
 
 
 def assert_scanned(data_file, workspace, monkeypatch, capsys):
@@ -152,7 +156,6 @@ def test_a_link_that_leaves_the_workspace_is_refused(
         "....//outside.csv",
         "~/outside.csv",
         "file://{parent}/outside.csv",
-        "../" * 300 + "outside.csv",
     ],
 )
 def test_an_odd_spelling_does_not_leave_the_workspace(path, workspace, monkeypatch):
@@ -160,6 +163,11 @@ def test_an_odd_spelling_does_not_leave_the_workspace(path, workspace, monkeypat
     code, opened = scan(path.format(parent=workspace.parent.as_posix()), monkeypatch)
     assert code == 1
     assert [file for file in opened if workspace.resolve() not in file.parents] == []
+
+
+def test_a_file_far_outside_the_workspace_is_refused(workspace, monkeypatch, capsys):
+    """Its folder is not the test's, so this holds that scan() still sees it."""
+    assert_refused("../" * 300 + "outside.csv", monkeypatch, capsys)
 
 
 @pytest.mark.parametrize("value", [None, ""])
