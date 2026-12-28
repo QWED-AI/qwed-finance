@@ -7,8 +7,8 @@ ignore_patterns_in_tests: true
 # Before it is opened, _safe_resolve follows .. and symlinks and refuses a
 # path outside GITHUB_WORKSPACE. The rule does not know that this function
 # checks the path. A suppression cannot name a line, so
-# tests/test_action_file_access.py fails if the file opens any other path, or
-# if a path outside the workspace is read.
+# tests/test_action_file_access.py fails if the file gains another open(), or
+# if a scan opens a file outside the workspace.
 #
 # Each suppression is an exception with an owner and an end date: expires is
 # the last day it applies, after which the scanner drops it with a notice;

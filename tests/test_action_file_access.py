@@ -2,13 +2,14 @@
 
 `.qwed.yml` excepts action_entrypoint.py from one path rule because
 `_safe_resolve` checks the workflow input before it is opened (#133). The
-exception covers the whole file, so these tests hold what it relies on: a path
-outside the workspace is refused, and no other path is opened.
+exception covers the whole file, so these tests hold what it relies on: a file
+outside the workspace is never opened, and the file gains no other open().
 """
 
 import ast
 import importlib.util
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,18 @@ action = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(action)
 
 ROWS = "cashflows,rate,llm_npv\n" '"-1000,300,400,400,300",0.1,$108.74\n'
+
+# Python reports every open, by any function, to its audit hooks. A hook cannot
+# be removed, so this one records only while a test asks it to.
+_opened: list | None = None
+
+
+def _record_open(event, args):
+    if _opened is not None and event == "open" and isinstance(args[0], (str, bytes)):
+        _opened.append(os.fsdecode(args[0]))
+
+
+sys.addaudithook(_record_open)
 
 
 @pytest.fixture
@@ -39,27 +52,39 @@ def workspace(tmp_path, monkeypatch):
 
 
 def scan(data_file, monkeypatch):
+    """Run a scan; return the test files it opened, with links followed."""
+    global _opened
     monkeypatch.setenv("INPUT_DATA_FILE", str(data_file))
-    action.action_scan_file("scan-npv")
+    _opened = seen = []
+    try:
+        action.action_scan_file("scan-npv")
+    except SystemExit as stopped:
+        assert stopped.code == 1
+    finally:
+        _opened = None
+    here = Path.cwd().resolve().parent
+    return [p for p in (Path(name).resolve() for name in seen) if here in p.parents]
 
 
-def assert_refused(data_file, workspace, monkeypatch, capsys):
-    with pytest.raises(SystemExit) as stopped:
-        scan(data_file, monkeypatch)
-    assert stopped.value.code == 1
+def assert_scanned(data_file, workspace, monkeypatch, capsys):
+    opened = scan(data_file, monkeypatch)
+    assert "All calculations verified!" in capsys.readouterr().out
+    assert (workspace / "sub" / "rows.csv").resolve() in opened
+
+
+def assert_refused(data_file, monkeypatch, capsys):
+    opened = scan(data_file, monkeypatch)
     assert "Path traversal detected" in capsys.readouterr().out
-    assert not (workspace.parent / "output.txt").exists()
+    assert opened == []
 
 
 @pytest.mark.parametrize("path", ["sub/rows.csv", "./sub/../sub/rows.csv"])
 def test_a_file_in_the_workspace_is_scanned(path, workspace, monkeypatch, capsys):
-    scan(path, monkeypatch)
-    assert "All calculations verified!" in capsys.readouterr().out
+    assert_scanned(path, workspace, monkeypatch, capsys)
 
 
 def test_an_absolute_path_in_the_workspace_is_scanned(workspace, monkeypatch, capsys):
-    scan(workspace / "sub" / "rows.csv", monkeypatch)
-    assert "All calculations verified!" in capsys.readouterr().out
+    assert_scanned(workspace / "sub" / "rows.csv", workspace, monkeypatch, capsys)
 
 
 @pytest.mark.parametrize(
@@ -76,7 +101,7 @@ def test_an_absolute_path_in_the_workspace_is_scanned(workspace, monkeypatch, ca
 def test_a_path_that_leaves_the_workspace_is_refused(
     path, workspace, monkeypatch, capsys
 ):
-    assert_refused(path, workspace, monkeypatch, capsys)
+    assert_refused(path, monkeypatch, capsys)
 
 
 @pytest.mark.parametrize(
@@ -84,7 +109,7 @@ def test_a_path_that_leaves_the_workspace_is_refused(
     ["outside.csv", "workspace-other/rows.csv", "workspace/../outside.csv"],
 )
 def test_an_absolute_path_outside_is_refused(name, workspace, monkeypatch, capsys):
-    assert_refused(f"{workspace.parent}/{name}", workspace, monkeypatch, capsys)
+    assert_refused(f"{workspace.parent}/{name}", monkeypatch, capsys)
 
 
 @pytest.mark.parametrize(
@@ -102,23 +127,25 @@ def test_a_link_that_leaves_the_workspace_is_refused(
         pytest.skip("this system does not let the user make links")
     if absolute:
         path = workspace / path
-    assert_refused(path, workspace, monkeypatch, capsys)
+    assert_refused(path, monkeypatch, capsys)
 
 
 def _calls(tree, name):
+    """Calls to `name`, also as a method or through a module (io.open)."""
     return [
         node
         for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == name
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func).rpartition(".")[2] == name
     ]
 
 
-def test_the_action_opens_no_other_path():
+def test_the_action_has_no_other_open():
     """A new open() needs its own review: the exception would hide it."""
     tree = ast.parse(ENTRYPOINT.read_text(encoding="utf-8"))
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     opened = sorted(
-        (name, ast.unparse(call.args[0]))
+        (name, ast.unparse(call.args[0] if call.args else call.func))
         for name, function in functions.items()
         for call in _calls(function, "open")
     )
