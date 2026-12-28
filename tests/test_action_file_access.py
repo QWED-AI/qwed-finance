@@ -52,28 +52,33 @@ def workspace(tmp_path, monkeypatch):
 
 
 def scan(data_file, monkeypatch):
-    """Run a scan; return the test files it opened, with links followed."""
+    """Run a scan; return its exit code and the test files it opened, with links
+    followed."""
     global _opened
     monkeypatch.setenv("INPUT_DATA_FILE", str(data_file))
     _opened = seen = []
+    code = 0
     try:
         action.action_scan_file("scan-npv")
     except SystemExit as stopped:
-        assert stopped.code == 1
+        code = stopped.code
     finally:
         _opened = None
     here = Path.cwd().resolve().parent
-    return [p for p in (Path(name).resolve() for name in seen) if here in p.parents]
+    files = [Path(name).resolve() for name in seen]
+    return code, [file for file in files if here in file.parents]
 
 
 def assert_scanned(data_file, workspace, monkeypatch, capsys):
-    opened = scan(data_file, monkeypatch)
+    code, opened = scan(data_file, monkeypatch)
+    assert code == 0
     assert "All calculations verified!" in capsys.readouterr().out
     assert (workspace / "sub" / "rows.csv").resolve() in opened
 
 
 def assert_refused(data_file, monkeypatch, capsys):
-    opened = scan(data_file, monkeypatch)
+    code, opened = scan(data_file, monkeypatch)
+    assert code == 1
     assert "Path traversal detected" in capsys.readouterr().out
     assert opened == []
 
