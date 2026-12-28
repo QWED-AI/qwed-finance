@@ -55,6 +55,8 @@ class Analysis:
     tree: Optional[exp.Expression] = None
     # The names given to a value without AS, as x in SELECT id x.
     bare_aliases: List[str] = field(default_factory=list)
+    # The words that are in the text but not, as a name, in the tree.
+    other_words: List[str] = field(default_factory=list)
 
     def refuse(self, violation: str) -> None:
         if violation not in self.violations and len(self.violations) < MAX_VIOLATIONS:
@@ -271,6 +273,14 @@ def _identifier_violations(name: str, dialect: str) -> Iterator[str]:
         yield f"A name longer than {_POSTGRES_NAME_BYTES} bytes, which PostgreSQL shortens"
 
 
+def _is_sequence_call(node: exp.Expression) -> bool:
+    """Whether *node* is ``s.nextval``. In quotes it is a column."""
+    if not isinstance(node, exp.Column) or not node.table:
+        return False
+    name = _identifier_part(node.this)
+    return name is not None and not name[1] and _ascii_lower(name[0]) in known.SEQUENCE_WORDS
+
+
 def _name_violations(node: exp.Expression, dialect: str) -> Iterator[str]:
     keyword = _bare_keyword(node)
     if keyword:
@@ -281,6 +291,8 @@ def _name_violations(node: exp.Expression, dialect: str) -> Iterator[str]:
         yield "A function or expression is used as a table"
     elif isinstance(node, exp.Column) and not isinstance(node.this, (exp.Identifier, exp.Star)):
         yield "A column name that is not a plain name"
+    elif dialect == "mysql" and _is_sequence_call(node):
+        yield f"{node.name.upper()} of a sequence is not read-only in MariaDB's Oracle mode"
     elif isinstance(node, exp.DataType):
         kind = getattr(node.this, "value", None)
         if kind not in known.DATA_TYPES:
@@ -437,18 +449,78 @@ def _bare_aliases(tokens: list, root: exp.Expression) -> List[str]:
     ]
 
 
+# The tokens of %s and of %(n)s, and which of them can look like a name.
+_PERCENT_PARAMETERS = (
+    ((TokenType.MOD, "s"), (1,)),
+    ((TokenType.MOD, TokenType.L_PAREN, None, TokenType.R_PAREN, "s"), (2, 4)),
+)
+
+
+def _is_parameter_name(tokens: list, at: int) -> bool:
+    """Whether the token at *at* is the n in ``:n``, ``@n`` or ``%(n)s``, or
+    one of the two s in ``%s`` and ``%(n)s``."""
+    if tokens[at].token_type == TokenType.IDENTIFIER or at == 0:
+        return False
+    before = tokens[at - 1]
+    if before.token_type in (TokenType.COLON, TokenType.PARAMETER):
+        return before.start + 1 == tokens[at].start
+    return any(
+        at >= place and _matches(tokens[at - place:at - place + len(shape)], shape)
+        for shape, places in _PERCENT_PARAMETERS for place in places
+    )
+
+
+def _matches(tokens: list, shape: tuple) -> bool:
+    """Whether *tokens* are those of *shape*: a type, a word, or None for any."""
+    return len(tokens) == len(shape) and all(
+        want is None or (token.text == want if isinstance(want, str) else token.token_type == want)
+        for token, want in zip(tokens, shape, strict=True)
+    )
+
+
+def _other_words(tokens: list, root: exp.Expression, dialect: str) -> List[str]:
+    """The words of the query that sqlglot did not read as a name, and that
+    the database might: it reads ``date_trunc(name, now())`` and, in MySQL,
+    ``SELECT text 'x'`` without a column. Left out are the words that are
+    surely a type, a function, a parameter or a reserved word."""
+    names = _name_starts(root)
+    words = []
+    for at, token in enumerate(tokens):
+        if token.start in names or not _WORD.fullmatch(token.text) or token.token_type in (
+            TokenType.STRING, TokenType.NUMBER
+        ):
+            continue
+        if token.token_type != TokenType.IDENTIFIER and _is_syntax(tokens, at, dialect):
+            continue
+        words.append(token.text)
+    return words
+
+
+def _is_syntax(tokens: list, at: int, dialect: str) -> bool:
+    """Whether the word at *at* can only be a type, a function, a parameter
+    or a reserved word."""
+    word = tokens[at].text.upper()
+    before = tokens[at - 1].token_type if at else None
+    after = tokens[at + 1].token_type if at + 1 < len(tokens) else None
+    return (
+        word in known.NEVER_A_COLUMN
+        or before in (TokenType.ALIAS, TokenType.DCOLON)
+        or after == TokenType.L_PAREN
+        or (after == TokenType.STRING and word in known.LITERAL_TYPES[dialect])
+        or (word != "S" and _is_parameter_name(tokens, at))
+    )
+
+
 def _check_nothing_is_lost(found: Analysis, tokens: list, root: exp.Expression, dialect: str) -> None:
     """Refuse a query of which sqlglot left something out or added
     something. It mends text that is not SQL: it reads ``x..accounts`` and
     ``FROM FROM.accounts`` as the table accounts, and from version 30
     ``TABLE users`` as a SELECT."""
     names = _name_starts(root)
-    # The n in :n and %(n)s, and the s in %s, are part of a parameter.
-    parameters = {parameter.name for parameter in root.find_all(exp.Placeholder)}
-    if parameters:
-        parameters.add("s")
-    lost = [token.text for token in tokens if _is_lost_name(token, names, dialect)]
-    if any(name not in parameters for name in lost):
+    if any(
+        _is_lost_name(token, names, dialect) and not _is_parameter_name(tokens, at)
+        for at, token in enumerate(tokens)
+    ):
         found.refuse("SQL parse error: a name in the query was not understood")
     if any(_is_loose_dot(tokens, at, names) for at in range(len(tokens))):
         found.refuse("SQL parse error: a dot without a name on each side")
@@ -542,6 +614,7 @@ def analyse(sql: str, dialect: str) -> Analysis:
         if dialect == "postgres":
             _check_types(found, tokens, root)
         found.bare_aliases = _bare_aliases(tokens, root)
+        found.other_words = _other_words(tokens, root, dialect)
         found.tree = root
     except UnreadableSQL as error:
         found.refuse(error.violation)
@@ -565,8 +638,6 @@ def _is_row_count(star: exp.Star) -> bool:
 def _holds_only_a_query(source: Optional[exp.Expression]) -> bool:
     """Whether *source* is one query in brackets, however many. In
     ``((SELECT id FROM t) q JOIN accounts)`` the brackets hold a join too."""
-    if not isinstance(source, exp.Subquery):
-        return False
     while isinstance(source, exp.Subquery):
         if source.args.get("joins"):
             return False
@@ -630,13 +701,13 @@ def _is_natural(join: exp.Join) -> bool:
     return str(join.args.get("method") or "").upper() == "NATURAL"
 
 
-def _renames_columns(source: exp.Expression) -> bool:
+def _renames_columns(source: exp.Expression, dialect: str) -> bool:
     """Whether *source*, a table or a join in brackets, gives its columns new
-    names. A subquery may: its own columns are checked where it is written."""
+    names. A subquery or CTE may: its own columns are checked where it is written."""
     alias = source.args.get("alias")
     if alias is None or not alias.args.get("columns"):
         return False
-    return not _holds_only_a_query(source)
+    return not _reads_checked_query(source, dialect)
 
 
 def _unnamed_reads(root: exp.Expression, dialect: str) -> Iterator[str]:
@@ -645,14 +716,20 @@ def _unnamed_reads(root: exp.Expression, dialect: str) -> Iterator[str]:
         yield "* reads every column"
     if any(_is_natural(join) for join in root.find_all(exp.Join)):
         yield "NATURAL JOIN compares every shared column"
-    if any(_renames_columns(source) for source in root.find_all(exp.Table, exp.Subquery)):
+    if any(_renames_columns(source, dialect) for source in root.find_all(exp.Table, exp.Subquery)):
         yield "a table's columns are renamed"
     if any(node.key in known.PATH_NODES for node in root.walk()):
         yield "a JSON or array value is read by path"
+    names = list(_named_columns(root))
+    for name, _ in names:
+        if _is_key_alias(name, dialect):
+            yield f"{name[:_MAX_LABEL]} can be another name of a key column"
     if dialect == "postgres":
         tables = _table_names(root, dialect)
-        for name, qualifier in _named_columns(root):
+        for name, qualifier in names:
             yield from _row_reads(name, qualifier, tables)
+    if dialect == "sqlite":
+        yield from _full_text_reads(root, names)
 
 
 def _named_columns(root: exp.Expression) -> Iterator[Tuple[str, str]]:
@@ -665,6 +742,22 @@ def _named_columns(root: exp.Expression) -> Iterator[Tuple[str, str]]:
         for name in join.args.get("using") or []:
             if isinstance(name, (exp.Identifier, exp.Column)):
                 yield name.name, ""
+
+
+def _is_key_alias(name: str, dialect: str) -> bool:
+    return _ascii_lower(name) in known.KEY_ALIASES[dialect]
+
+
+def _full_text_reads(root: exp.Expression, names: List[Tuple[str, str]]) -> Iterator[str]:
+    """SQLite: a full-text table has a hidden column with the table's own
+    name, and ``docs = 'word'`` searches every column of docs."""
+    tables = {
+        _ascii_lower(table.name) for table in root.find_all(exp.Table)
+        if not _is_cte(table, "sqlite")
+    }
+    for name, _ in names:
+        if _ascii_lower(name) in tables:
+            yield f"{name[:_MAX_LABEL]} can stand for every column of a full-text table"
 
 
 def _row_reads(name: str, qualifier: str, tables: Set[str]) -> Iterator[str]:
@@ -691,9 +784,14 @@ def restricted_column_violations(
     for name in query.bare_aliases:
         # MariaDB reads SELECT SQL_CACHE ssn as the column ssn. Which words do
         # that differs by version, so AS has to show that it is an alias.
-        if spellings(name) & refused:
+        if spellings(name) & refused or _is_key_alias(name, dialect):
             found.refuse(
                 f"Restricted columns cannot be ruled out: {name[:_MAX_LABEL]} is an alias without AS"
+            )
+    for word in query.other_words:
+        if spellings(word) & refused:
+            found.refuse(
+                f"Restricted columns cannot be ruled out: {word[:_MAX_LABEL]} may be a column or a word of SQL"
             )
     for read in _unnamed_reads(query.tree, dialect):
         found.refuse(f"Restricted columns cannot be ruled out: {read}")

@@ -216,8 +216,12 @@ The guard admits what it knows and refuses the rest:
   empty allow-list allows no table.
 - **Restricted columns** (`verify_column_access`). Naming one is refused, and
   so is a read that could reach one unnamed: `SELECT *` from a table, a whole
-  row, `NATURAL JOIN`, or a path into a JSON value. `COUNT(*)` is fine. To use
-  a restricted name as an alias, write `AS`: `SELECT NULL AS ssn`.
+  row, `NATURAL JOIN`, a path into a JSON value, another name of the table's key
+  (`rowid` in SQLite, `_rowid` in MySQL), or a search of a whole SQLite full-text
+  table. `COUNT(*)` is fine. To use a restricted name as an alias, write `AS`:
+  `SELECT NULL AS ssn`. If the restricted name is also a word of SQL, such as
+  `date` or `text`, a query that uses the word in a way that may be the column is
+  refused.
 - **User input** (`verify_no_injection`) must lie inside one string or be a
   number. If your application passes it separately, as a query parameter, say
   so with `bound=True`: the query's text cannot show what is bound to a `?`.
@@ -226,14 +230,17 @@ The guard admits what it knows and refuses the rest:
 Set `dialect` to the database that runs the query: `"postgres"` (default),
 `"mysql"` (also MariaDB) or `"sqlite"`. Text that these databases read in
 different ways, such as a backslash in a string or a number glued to a word
-(`1e1FROM users`), is refused.
+(`1e1FROM users`), is refused. For SQLite so is `::`: write `CAST(x AS TEXT)`.
 
-**Not covered:** how much a query costs to run, functions that your database
+**Not covered:** how much a query costs to run, what a hint (`/*+ ... */`) asks
+of the server, functions that your database
 defines itself under the name of a built-in one (with `dialect="mysql"` on
 MariaDB, that includes `ANY_VALUE` and `GROUPING`, which only MySQL has built
-in), and restricted data inside a JSON column that is read whole (restrict that
-column). Give the database user
-read-only rights as well: the guard is one layer, not the only one.
+in), a function of your own that takes a whole row and is called as `t.func`,
+restricted data inside a JSON column that is read whole (restrict that
+column), and restricted data that a view or another table holds under a different
+column name (leave it off the allow-list, or restrict that name too). Give the
+database user read-only rights as well: the guard is one layer, not the only one.
 
 ### 6. Cross Guard (Multi-Layer Verification)
 **Combine multiple guards for comprehensive verification.**

@@ -31,6 +31,11 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
     into a JSON value are refused. A join in brackets counts as the tables
     in it, also when a subquery comes first. A restricted name used as an
     alias without `AS` is refused too: MariaDB reads `SELECT SQL_CACHE ssn` as the column.
+    So are the other names of a table's key (`rowid`, `oid` and `_rowid_` in
+    SQLite, `_rowid` in MySQL and MariaDB), which return `ssn` where it is the
+    key, and a search of a whole SQLite full-text table (`docs = 'word'`).
+    A restricted column with the name of an SQL word is seen where the parser
+    takes it for that word, as in `date_trunc(name, now())`.
   - *Injection:* `verify_no_injection` checks that the input is in the
     query and stays inside one string or number. There is no list of
     patterns to get around. A query with a parameter is not enough, since
@@ -41,7 +46,10 @@ v2.1.0 are documented as [GitHub Releases](https://github.com/QWED-AI/qwed-finan
   - Text that databases split in different ways (a backslash, `--` without
     a space, nested comments, prefixed or dollar-quoted strings, a number
     glued to a word as in `1e1FROM users`) and text
-    that the parser mends, such as `users..accounts`, are refused.
+    that the parser mends, such as `users..accounts`, are refused. So are
+    `s.nextval` for MySQL, which moves a sequence on in MariaDB's Oracle mode,
+    and `::` for SQLite, which reads `$1::char('...')` as the name of one
+    parameter and what follows the first space as SQL.
 - **The GitHub Action's scan modes no longer pass rows they did not verify
   (#101).** `scan-npv`, `scan-bonds`, `scan-fx` and `scan-risk` counted
   every row that was not a confirmed mismatch as passed: a missing or

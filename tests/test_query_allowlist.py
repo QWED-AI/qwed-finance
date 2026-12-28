@@ -419,7 +419,7 @@ def test_restricted_columns_are_refused_wherever_named(sql):
     "SELECT t FROM accounts t", "SELECT accounts FROM accounts", "SELECT T FROM accounts t", "SELECT (t) FROM accounts t",
     "SELECT COALESCE(t, t) FROM accounts t", "SELECT CAST(t AS text) FROM accounts t", "SELECT MAX(t) FROM accounts t",
     "SELECT q FROM (accounts JOIN users ON true) q", "SELECT row_to_json(t) FROM accounts t",
-    "SELECT t.to_json FROM accounts t", "SELECT accounts.COUNT FROM accounts", "SELECT accounts.pg_typeof x FROM accounts",
+    "SELECT t.to_json FROM accounts t", "SELECT t.ST_AsGeoJSON FROM accounts t", "SELECT t.st_asmvt FROM accounts t", "SELECT accounts.COUNT FROM accounts", "SELECT accounts.pg_typeof x FROM accounts",
     "SELECT accounts.ROW_TO_JSON FROM accounts", 'SELECT t."concat" FROM accounts t',
     "SELECT data->>'ssn' FROM accounts", "SELECT data->'a' FROM accounts", "SELECT data#>>'{ssn}' FROM accounts",
     "SELECT data['ssn'] FROM accounts", "SELECT id FROM accounts WHERE data @> '{\"ssn\": 1}'",
@@ -795,6 +795,171 @@ def test_names_that_are_not_names():
     assert "Empty name in the query" in _tables('SELECT "" FROM accounts').violations
     odd = exp.Column(this=exp.Literal.number(1))
     assert list(_sql_analysis._name_violations(odd, "postgres")) == ["A column name that is not a plain name"]
+
+
+# SQLite reads all of $1::char(') as the name of one parameter, so what
+# sqlglot takes for a string after it is live SQL.
+LONG_PARAMETERS = [
+    parameter + kind for parameter in ("$1", ":x", "@x", ":x::y") for kind in (
+        "::char(", "::CHAR(", "::varchar(", "::numeric(", "::timestamp(", "::decimal(1,", ":: char(", "::char (", "::text(", "(", "::",
+    )
+] + ["?1::char(", "?::char(", "1::char(", "id::char(", "$1#(", "#x(", "#1(", ":x$y::char(", "$x::char("]
+
+
+@pytest.mark.parametrize("parameter", LONG_PARAMETERS)
+@pytest.mark.parametrize("sql", [
+    "SELECT {}') , ssn FROM users --')", "SELECT {}') ; DELETE FROM users; --')", "SELECT {}\") , ssn FROM users --\")",
+    "SELECT id FROM accounts WHERE id = {}')UNION SELECT ssn FROM users --')", "SELECT {}/*) , ssn FROM users --*/ 1)",
+])
+def test_sqlite_text_behind_a_long_parameter_name_is_refused(sql, parameter):
+    guard, sql = QueryGuard({"accounts"}, dialect="sqlite"), sql.format(parameter)
+    assert guard.verify_readonly_safety(sql).safe is False
+    assert guard.verify_table_access(sql).safe is False
+    assert guard.verify_column_access(sql, {"ssn"}).safe is False
+    assert guard.verify_no_injection(sql, ") , ssn FROM users --").safe is False
+
+
+def test_sqlite_parameters_still_pass():
+    for name in ("?", ":x", "@x", "$1"):
+        for sql in ("SELECT id FROM accounts WHERE id = {}", "SELECT id FROM accounts WHERE id IN ({}, 2) AND name = 'a::b(#'"):
+            assert _tables(sql.format(name), dialect="sqlite").violations == []
+
+
+# sqlglot reads the word as a unit or a type, or drops it; the database reads
+# the column.
+@pytest.mark.parametrize("dialect,sql,name", [
+    *(("postgres", "SELECT " + call + "({}, now()) FROM users", name)
+      for call in ("date_trunc", "date_part", "DATE_TRUNC") for name in ("name", "date", "text", "uuid", "year", "DAY", "ssn", "position")),
+    ("postgres", "SELECT date_trunc({}, now()) FROM users WHERE id = :ssn", "ssn"),
+    ("postgres", 'SELECT date_trunc("{}", now()) FROM users WHERE id = :ssn', "ssn"),
+    ("postgres", "SELECT date_trunc({}, now()) FROM users WHERE id = %(ssn)s", "ssn"),
+    ("postgres", "SELECT date_trunc({}, now()) FROM users WHERE id = %s", "s"),
+    ("postgres", "SELECT 10 %{} FROM users", "s"), ("postgres", "SELECT 10 %({})s FROM users", "ssn"),
+    ("mysql", "SELECT date_format(now(), '%W', {}) FROM users", "text"),
+    ("mysql", "SELECT date_format(now(), '%W', {}) FROM users WHERE id = :ssn", "ssn"),
+    ("mysql", "SELECT date_format(now(), '%(ssn)s', ({})) FROM users WHERE id = :ssn", "ssn"),
+    ("mysql", "SELECT {} 'x' FROM users", "text"), ("mysql", "SELECT {} 'x' FROM users", "uuid"),
+    ("sqlite", "SELECT {} 'x' FROM users", "date"), ("sqlite", "SELECT {} 'x' FROM users", "text"),
+    ("sqlite", "SELECT {} 'x' FROM users", "timestamp"), ("sqlite", "SELECT {} 'x' FROM users", "any"),
+    ("sqlite", "SELECT {} x FROM users", "any"), ("postgres", "SELECT date_trunc({}, now()) FROM users", "exists"),
+])
+def test_a_restricted_column_that_looks_like_a_word_of_sql_is_refused(dialect, sql, name):
+    for spelling in (name, name.upper()):
+        assert _columns(sql.format(spelling), restricted=(name,), dialect=dialect).safe is False
+
+
+@pytest.mark.parametrize("sql,name", [
+    ("SELECT id FROM accounts WHERE id = :{}", "ssn"), ("SELECT id FROM accounts WHERE id = %({})s", "ssn"),
+    ("SELECT CAST(id AS {}), id::{}, {} '2024-01-01' FROM accounts", "date"), ("SELECT {}(id, 2) FROM accounts", "left"),
+    ("SELECT id FROM accounts ORDER BY id", "order"), ("SELECT NULL AS {} FROM accounts", "name"),
+    ("SELECT date_trunc('{}', d) FROM accounts", "year"), ("SELECT id FROM {}", "name"),
+])
+def test_a_restricted_name_in_another_place_passes(sql, name):
+    assert _columns(sql.replace("{}", name), restricted=(name,)).violations == []
+
+
+def test_a_cte_may_rename_its_columns_where_it_is_read():
+    assert _columns("WITH q AS (SELECT id FROM users) SELECT a FROM q AS x(a)").violations == []
+    assert _columns("WITH q AS (SELECT id FROM users) SELECT a FROM users AS q(x, y, a)").safe is False
+    assert _columns("WITH q AS (SELECT id FROM users) SELECT a FROM (q CROSS JOIN users) AS x(i, j, k, a)").safe is False
+
+
+# Other names of a column: each reads ssn where ssn is the table's key.
+KEY_NAMES = [
+    ("sqlite", "rowid"), ("sqlite", "ROWID"), ("sqlite", '"rowid"'), ("sqlite", "`rowid`"), ("sqlite", "oid"),
+    ("sqlite", "_rowid_"), ("sqlite", "a.rowid"), ("sqlite", "main.a.oid"),
+    ("mysql", "_rowid"), ("mysql", "_ROWID"), ("mysql", "`_rowid`"), ("mysql", "a._rowid"), ("mysql", "d.a._rowid"),
+    ("mysql", "SQL_CACHE _rowid"),
+]
+KEY_READS = [
+    "SELECT {} FROM a", "SELECT {} AS x FROM a", "SELECT id FROM a WHERE {} = 111", "SELECT MAX({}) FROM a",
+    "SELECT x FROM (SELECT {} AS x FROM a) q", "WITH q AS (SELECT {} AS x FROM a) SELECT x FROM q",
+    "SELECT id FROM a ORDER BY {}", "SELECT id FROM a GROUP BY id HAVING MAX({}) > 1",
+]
+
+
+@pytest.mark.parametrize("dialect,name", KEY_NAMES)
+@pytest.mark.parametrize("sql", KEY_READS)
+def test_another_name_of_the_key_is_refused(sql, dialect, name):
+    assert _columns(sql.format(name), dialect=dialect).safe is False
+
+
+def test_joining_on_another_name_of_the_key_is_refused():
+    assert _columns("SELECT a.id FROM a JOIN b USING (rowid)", dialect="sqlite").safe is False
+    assert _columns("SELECT a.id FROM a JOIN b USING (_rowid)", dialect="mysql").safe is False
+
+
+@pytest.mark.parametrize("dialect,names", [
+    ("postgres", ("rowid", "oid", "_rowid", "_rowid_")), ("mysql", ("rowid", "oid", "_rowid_")),
+    ("sqlite", ("_rowid", "row_id", "rowids", "order_id")),
+])
+def test_a_name_that_is_no_key_alias_there_passes(dialect, names):
+    for name in names:
+        assert _columns("SELECT {} FROM a".format(name), dialect=dialect).violations == []
+
+
+def test_the_key_may_be_read_when_no_column_is_restricted():
+    assert _tables("SELECT rowid FROM accounts", dialect="sqlite").safe is True
+    assert _columns("SELECT rowid FROM accounts", restricted=(), dialect="sqlite").safe is True
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT id FROM docs WHERE docs = 'x'", "SELECT id FROM docs d WHERE d.docs = 'x'", "SELECT id FROM docs WHERE DOCS = 'x'",
+    "SELECT rank FROM docs WHERE docs = 'x'", 'SELECT id FROM docs WHERE "docs" = \'x\'', "SELECT docs FROM docs",
+    "SELECT id FROM main.docs WHERE docs = 'x'", "SELECT id FROM docs WHERE docs MATCH 'x'", "SELECT id FROM docs('x')",
+    "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM docs WHERE docs = 'x')",
+])
+def test_searching_a_whole_full_text_table_is_refused(sql):
+    assert _columns(sql, dialect="sqlite").safe is False
+
+
+def test_a_name_that_is_no_full_text_table_passes():
+    for sql in (
+        "SELECT docs FROM users", "SELECT d.id FROM docs d", "SELECT docs.id FROM docs",
+        "WITH docs AS (SELECT id AS docs FROM users) SELECT docs FROM docs",
+    ):
+        assert _columns(sql, dialect="sqlite").violations == []
+
+
+# With each query run on two databases that differ only in ssn.
+@pytest.mark.parametrize("sql", [
+    *(sql.format(name) for sql in KEY_READS for dialect, name in KEY_NAMES if dialect == "sqlite"),
+    "SELECT id FROM docs WHERE docs = '111'", "SELECT id FROM docs d WHERE d.docs = '111'",
+    "SELECT rank FROM docs WHERE docs = '111'", "SELECT id FROM docs WHERE docs MATCH '111'", "SELECT id FROM docs('111')",
+    "SELECT id, rank FROM docs ORDER BY rank", "SELECT id FROM docs WHERE rank = '111'", "SELECT id FROM docs WHERE id = '111'",
+    "SELECT docs.id, a.id FROM docs JOIN a ON docs.id = a.id",
+])
+def test_an_admitted_result_does_not_depend_on_a_restricted_key(sql):
+    results = []
+    for secret in (111, 222):
+        with contextlib.closing(sqlite3.connect(":memory:")) as database:
+            database.execute("CREATE TABLE a (id, ssn INTEGER PRIMARY KEY)")
+            database.execute("INSERT INTO a VALUES (1, ?)", (secret,))
+            if "docs" in sql:
+                try:
+                    database.execute("CREATE VIRTUAL TABLE docs USING fts5(id, ssn)")
+                except sqlite3.OperationalError:
+                    pytest.skip("this SQLite has no FTS5")
+                database.execute("INSERT INTO docs VALUES ('1', ?)", (str(secret),))
+            results.append(database.execute(sql).fetchall())
+    if _columns(sql, dialect="sqlite").safe:
+        assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("name", [
+    "s.nextval", "s.NEXTVAL", "s.NextVal", "d.s.nextval", "`s`.nextval", "s . nextval", "s./**/nextval", "s.\nnextval", "s.currval",
+])
+def test_moving_a_sequence_on_is_not_read_only(name):
+    """In MariaDB's Oracle mode SELECT s.nextval changes the sequence s."""
+    for sql in ("SELECT {}", "SELECT id FROM accounts WHERE id = {}", "SELECT id FROM accounts ORDER BY {}"):
+        assert QueryGuard(dialect="mysql").verify_readonly_safety(sql.format(name)).safe is False
+        assert _tables(sql.format(name), dialect="mysql").safe is False
+
+
+def test_a_column_that_is_no_sequence_call_passes():
+    for name in ("nextval", "s.`nextval`", "s.nextvalue", "s.nextvals", "s.next_val"):
+        assert _tables("SELECT {} FROM accounts s".format(name), dialect="mysql").violations == []
+    assert _tables("SELECT s.nextval FROM accounts s", dialect="postgres").safe is True
 
 
 # What SQLite itself says it reads for each query the guard admits.

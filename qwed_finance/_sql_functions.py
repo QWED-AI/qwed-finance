@@ -105,6 +105,13 @@ RESERVED_WORDS = frozenset({
     "VARIADIC", "WHEN", "WHERE", "WINDOW", "WITH",
 })
 
+# The common words that no database takes for a column without quotes. (ANY and
+# END are columns to SQLite, EXISTS is one to PostgreSQL.)
+NEVER_A_COLUMN = frozenset({
+    "ALL", "AND", "AS", "CASE", "DISTINCT", "ELSE", "FROM", "GROUP", "HAVING", "IN", "IS", "JOIN",
+    "LIMIT", "NOT", "NULL", "ON", "OR", "ORDER", "SELECT", "THEN", "UNION", "USING", "WHEN", "WHERE",
+})
+
 # sqlglot's names (Expression.key) for the parts of a query that only read.
 QUERY_NODES = frozenset({"select", "union", "except", "intersect"})
 _STRUCTURE_NODES = QUERY_NODES | frozenset({
@@ -182,6 +189,14 @@ DATA_TYPES = frozenset({
     "TIMESTAMPTZ", "TINYINT", "UBIGINT", "UINT", "UUID", "VARCHAR",
 })
 
+# The types that DATE '2024-01-01' can name. Elsewhere, as in SELECT text 'x',
+# the word is a column and the string its alias.
+LITERAL_TYPES = {
+    "postgres": DATA_TYPES | POSTGRES_TYPE_NAMES,
+    "mysql": frozenset({"DATE", "TIME", "TIMESTAMP"}),
+    "sqlite": frozenset(),
+}
+
 # PostgreSQL reads t.f, where t has no column f, as f(t). These turn a whole
 # row into one value, so t.to_json is every column of t.
 ROW_FUNCTIONS = frozenset({
@@ -191,8 +206,20 @@ ROW_FUNCTIONS = frozenset({
     "jsonb_build_array", "jsonb_build_object", "max", "min", "num_nonnulls", "num_nulls",
     "pg_collation_for", "pg_column_compression", "pg_column_size", "pg_column_toast_chunk_id",
     "pg_typeof", "quote_literal", "quote_nullable", "record_out", "record_send", "row_to_json",
-    "to_json", "to_jsonb",
+    "st_asflatgeobuf", "st_asgeobuf", "st_asgeojson", "st_asmvt", "to_json", "to_jsonb",
 })
+
+# Names a database gives a table's integer key besides its own: where ssn is
+# the INTEGER PRIMARY KEY, SQLite reads rowid as ssn. In MySQL and MariaDB it
+# is _rowid, also for a unique key. PostgreSQL has none.
+KEY_ALIASES = {
+    "postgres": frozenset(),
+    "mysql": frozenset({"_rowid"}),
+    "sqlite": frozenset({"rowid", "oid", "_rowid_"}),
+}
+
+# In MariaDB's Oracle mode, s.nextval moves the sequence s on.
+SEQUENCE_WORDS = frozenset({"currval", "nextval"})
 
 # How a refused statement is named in a violation, by sqlglot's name for it.
 MUTATIONS = {
