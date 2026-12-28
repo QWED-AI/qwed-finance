@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 import sqlglot
 from sqlglot import exp
@@ -36,7 +36,7 @@ _MAX_LABEL = 60
 _POSTGRES_NAME_BYTES = 63
 
 _WORD = re.compile(r"\w+", re.UNICODE)
-_NAME_PART = re.compile(r'"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|(\w[\w$]*)')
+_PLAIN_NAME = re.compile(r"\w[\w$]*")
 
 NamePart = Tuple[str, bool]
 TableName = Tuple[NamePart, ...]
@@ -97,6 +97,30 @@ def display_name(table: TableName) -> str:
     return ".".join(name for name, _ in table)
 
 
+def _quoted_name(text: str) -> str:
+    """The name in quotes that *text* starts with, as written, or "" if
+    there is none. A quote in the name is doubled."""
+    quote, at = text[0], 1
+    while (at := text.find(quote, at)) != -1:
+        if text[at + 1:at + 2] != quote:
+            return text[:at + 1] if at > 1 else ""
+        at += 2
+    return ""
+
+
+def _name_part(text: str) -> Tuple[Optional[NamePart], str]:
+    """The name that *text* starts with, None if there is none, and the
+    text after it."""
+    if text[:1] in ('"', "`"):
+        written, quote = _quoted_name(text), text[0]
+        part = (written[1:-1].replace(quote * 2, quote), True)
+    else:
+        match = _PLAIN_NAME.match(text)
+        written = match.group() if match else ""
+        part = (written, False)
+    return (part if written else None), text[len(written):].lstrip()
+
+
 def parse_table_name(entry: str) -> TableName:
     """An allow-list entry, written as in SQL: ``accounts``,
     ``public.accounts`` or ``"Accounts"``. A name with a space or a sign
@@ -106,18 +130,11 @@ def parse_table_name(entry: str) -> TableName:
     parts: List[NamePart] = []
     rest, more = entry.strip(), True
     while more:
-        match = _NAME_PART.match(rest)
-        rest = rest[match.end():].lstrip() if match else rest
+        part, rest = _name_part(rest)
         more = rest.startswith(".")
-        if match is None or (rest and not more):
+        if part is None or (rest and not more):
             raise ValueError(f"Not a name as written in SQL: {entry!r}. Quote one with other characters in it")
-        double, backtick, plain = match.group(1), match.group(2), match.group(3)
-        if plain is not None:
-            parts.append((plain, False))
-        elif double is not None:
-            parts.append((double.replace('""', '"'), True))
-        else:
-            parts.append((backtick.replace("``", "`"), True))
+        parts.append(part)
         rest = rest[1:].lstrip()
     return tuple(parts)
 
@@ -492,7 +509,9 @@ def _other_words(tokens: list, root: exp.Expression, dialect: str) -> List[str]:
             TokenType.STRING, TokenType.NUMBER
         ):
             continue
-        if token.token_type != TokenType.IDENTIFIER and _is_syntax(tokens, at, dialect):
+        if token.token_type != TokenType.IDENTIFIER and (
+            _is_syntax(tokens, at, dialect) or _is_word_by_place(tokens, at, names)
+        ):
             continue
         words.append(token.text)
     return words
@@ -511,6 +530,31 @@ def _is_syntax(tokens: list, at: int, dialect: str) -> bool:
         or (after == TokenType.STRING and word in known.LITERAL_TYPES[dialect])
         or (word != "S" and _is_parameter_name(tokens, at))
     )
+
+
+# What can end a value, besides a name.
+_VALUE_ENDS = frozenset({
+    TokenType.STRING, TokenType.NUMBER, TokenType.R_PAREN, TokenType.END, TokenType.NULL,
+})
+
+
+def _is_word_by_place(tokens: list, at: int, names: Set[int]) -> bool:
+    """Whether the word at *at* stands where no column can: YEAR in
+    ``EXTRACT(YEAR FROM d)``, MONTH in ``INTERVAL '1' MONTH``, DESC after a
+    value, or LAST in ``NULLS LAST``. SQLite takes DESC for a column where a
+    value starts."""
+    word = tokens[at].text.upper()
+    before = [token.text.upper() for token in tokens[max(at - 2, 0):at]]
+    after = tokens[at + 1].token_type if at + 1 < len(tokens) else None
+    if not before:
+        return False
+    if word in ("ASC", "DESC"):
+        return tokens[at - 1].start in names or tokens[at - 1].token_type in _VALUE_ENDS
+    if word in ("FIRST", "LAST"):
+        return before[-1] == "NULLS"
+    if before == ["EXTRACT", "("]:
+        return after == TokenType.FROM
+    return before[0] == "INTERVAL" and tokens[at - 1].token_type in (TokenType.STRING, TokenType.NUMBER)
 
 
 def _check_nothing_is_lost(found: Analysis, tokens: list, root: exp.Expression, dialect: str) -> None:
@@ -753,12 +797,17 @@ def _is_key_alias(name: str, dialect: str) -> bool:
 def _full_text_reads(root: exp.Expression, names: List[Tuple[str, str]]) -> Iterator[str]:
     """SQLite: a full-text table has a hidden column with the table's own
     name, and ``docs = 'word'`` searches every column of docs."""
-    tables = {
-        _ascii_lower(table.name) for table in root.find_all(exp.Table)
-        if not _is_cte(table, "sqlite")
-    }
-    for name, _ in names:
-        if _ascii_lower(name) in tables:
+    tables: Dict[str, Set[str]] = {}
+    for table in root.find_all(exp.Table):
+        if not _is_cte(table, "sqlite"):
+            tables.setdefault(_ascii_lower(table.alias_or_name), set()).add(_ascii_lower(table.name))
+    every = set().union(*tables.values())
+    # A subquery or a join in brackets can go by the name of a table elsewhere.
+    unsure = {_ascii_lower(source.alias) for source in root.find_all(exp.Subquery)}
+    for name, qualifier in names:
+        source = _ascii_lower(qualifier)
+        reach = every if source in unsure else tables.get(source, every)
+        if _ascii_lower(name) in reach:
             yield f"{name[:_MAX_LABEL]} can stand for every column of a full-text table"
 
 

@@ -858,6 +858,45 @@ def test_a_restricted_name_in_another_place_passes(sql, name):
     assert _columns(sql.replace("{}", name), restricted=(name,)).violations == []
 
 
+@pytest.mark.parametrize("dialect", ["postgres", "mysql", "sqlite"])
+@pytest.mark.parametrize("sql,name", [
+    ("SELECT id FROM a ORDER BY id {}", "asc"), ("SELECT id FROM a ORDER BY id {}, x", "desc"),
+    ("SELECT id FROM a ORDER BY 1 {} LIMIT 5", "desc"), ("SELECT id FROM a ORDER BY MAX(id) {}", "desc"),
+    ("SELECT id FROM a ORDER BY CASE WHEN id = 1 THEN 2 END {}", "desc"),
+    ("SELECT RANK() OVER (ORDER BY id {}) FROM a", "desc"),
+    ("SELECT id FROM a ORDER BY id NULLS {}", "first"), ("SELECT id FROM a ORDER BY id DESC NULLS {}", "last"),
+])
+def test_a_word_of_the_sort_order_is_no_column(dialect, sql, name):
+    for spelling in (name, name.upper()):
+        assert _columns(sql.format(spelling), restricted=(name,), dialect=dialect).violations == []
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mysql"])
+@pytest.mark.parametrize("sql,name", [
+    ("SELECT EXTRACT({} FROM d) FROM a", "year"), ("SELECT id FROM a WHERE EXTRACT( {} FROM d ) = 5", "month"),
+    ("SELECT d + INTERVAL '1' {} FROM a", "month"),
+])
+def test_a_part_of_a_date_is_no_column(dialect, sql, name):
+    for spelling in (name, name.upper()):
+        assert _columns(sql.format(spelling), restricted=(name,), dialect=dialect).violations == []
+
+
+@pytest.mark.parametrize("sql,name,dialect", [
+    ("SELECT EXTRACT(YEAR FROM {}) FROM a", "year", "postgres"), ("SELECT EXTRACT(YEAR FROM {}) FROM a", "year", "mysql"),
+    ("SELECT EXTRACT(YEAR FROM d), {} FROM a", "year", "postgres"), ("SELECT INTERVAL {} DAY + d FROM a", "day", "mysql"),
+    ("SELECT INTERVAL '1' DAY, {} FROM a", "day", "postgres"), ("SELECT INTERVAL(1, {}) FROM a", "day", "mysql"),
+    ("SELECT {} FROM a", "desc", "sqlite"), ("SELECT id FROM a ORDER BY {}", "desc", "sqlite"),
+    ("SELECT id FROM a ORDER BY {} DESC", "desc", "sqlite"), ("SELECT id FROM a WHERE {} = 'x'", "desc", "sqlite"),
+    ("SELECT id + {} FROM a", "asc", "sqlite"), ("SELECT DISTINCT {} FROM a", "desc", "sqlite"),
+    ("SELECT id FROM a ORDER BY id DESC, {}", "desc", "sqlite"), ("SELECT id FROM a ORDER BY a.{} DESC", "desc", "sqlite"),
+    ("SELECT id FROM a ORDER BY {} NULLS LAST", "last", "sqlite"), ("SELECT id FROM a ORDER BY {}", "first", "postgres"),
+    ("SELECT TRIM({} FROM id) FROM a", "year", "postgres"),
+])
+def test_the_same_word_in_the_place_of_a_column_is_refused(sql, name, dialect):
+    for spelling in (name, name.upper()):
+        assert _columns(sql.format(spelling), restricted=(name,), dialect=dialect).safe is False
+
+
 def test_a_cte_may_rename_its_columns_where_it_is_read():
     assert _columns("WITH q AS (SELECT id FROM users) SELECT a FROM q AS x(a)").violations == []
     assert _columns("WITH q AS (SELECT id FROM users) SELECT a FROM users AS q(x, y, a)").safe is False
@@ -908,6 +947,9 @@ def test_the_key_may_be_read_when_no_column_is_restricted():
     "SELECT rank FROM docs WHERE docs = 'x'", 'SELECT id FROM docs WHERE "docs" = \'x\'', "SELECT docs FROM docs",
     "SELECT id FROM main.docs WHERE docs = 'x'", "SELECT id FROM docs WHERE docs MATCH 'x'", "SELECT id FROM docs('x')",
     "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM docs WHERE docs = 'x')",
+    "SELECT docs FROM users u JOIN docs d ON u.id = d.id", "SELECT D.docs FROM users u JOIN docs d ON u.id = d.id",
+    "SELECT u.docs FROM users u WHERE id IN (SELECT id FROM docs u WHERE u.docs = 'x')",
+    "SELECT u.docs FROM (docs CROSS JOIN a) AS u WHERE EXISTS (SELECT 1 FROM users u)",
 ])
 def test_searching_a_whole_full_text_table_is_refused(sql):
     assert _columns(sql, dialect="sqlite").safe is False
@@ -916,6 +958,7 @@ def test_searching_a_whole_full_text_table_is_refused(sql):
 def test_a_name_that_is_no_full_text_table_passes():
     for sql in (
         "SELECT docs FROM users", "SELECT d.id FROM docs d", "SELECT docs.id FROM docs",
+        "SELECT u.docs FROM users u JOIN docs d ON u.id = d.id", "SELECT users.docs FROM main.users JOIN docs USING (id)",
         "WITH docs AS (SELECT id AS docs FROM users) SELECT docs FROM docs",
     ):
         assert _columns(sql, dialect="sqlite").violations == []
