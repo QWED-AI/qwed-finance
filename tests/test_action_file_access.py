@@ -1,0 +1,141 @@
+"""The GitHub Action reads its data file only from inside the workspace.
+
+`.qwed.yml` excepts action_entrypoint.py from one path rule because
+`_safe_resolve` checks the workflow input before it is opened (#133). The
+exception covers the whole file, so these tests hold what it relies on: a path
+outside the workspace is refused, and no other path is opened.
+"""
+
+import ast
+import importlib.util
+import os
+from pathlib import Path
+
+import pytest
+
+ENTRYPOINT = Path(__file__).resolve().parent.parent / "action_entrypoint.py"
+_spec = importlib.util.spec_from_file_location("action_file_access", ENTRYPOINT)
+action = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(action)
+
+ROWS = "cashflows,rate,llm_npv\n" '"-1000,300,400,400,300",0.1,$108.74\n'
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """A workspace with a good file, next to good files it must not reach."""
+    root = tmp_path / "workspace"
+    for folder in (root / "sub", tmp_path / "workspace-other"):
+        folder.mkdir(parents=True)
+        (folder / "rows.csv").write_text(ROWS)
+    (tmp_path / "outside.csv").write_text(ROWS)
+    (tmp_path / "outside.json").write_text("[]")
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(root))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output.txt"))
+    monkeypatch.setenv("INPUT_FAIL_ON_ERROR", "true")
+    monkeypatch.setenv("INPUT_OUTPUT_FORMAT", "text")
+    return root
+
+
+def scan(data_file, monkeypatch):
+    monkeypatch.setenv("INPUT_DATA_FILE", str(data_file))
+    action.action_scan_file("scan-npv")
+
+
+def assert_refused(data_file, workspace, monkeypatch, capsys):
+    with pytest.raises(SystemExit) as stopped:
+        scan(data_file, monkeypatch)
+    assert stopped.value.code == 1
+    assert "Path traversal detected" in capsys.readouterr().out
+    assert not (workspace.parent / "output.txt").exists()
+
+
+@pytest.mark.parametrize("path", ["sub/rows.csv", "./sub/../sub/rows.csv"])
+def test_a_file_in_the_workspace_is_scanned(path, workspace, monkeypatch, capsys):
+    scan(path, monkeypatch)
+    assert "All calculations verified!" in capsys.readouterr().out
+
+
+def test_an_absolute_path_in_the_workspace_is_scanned(workspace, monkeypatch, capsys):
+    scan(workspace / "sub" / "rows.csv", monkeypatch)
+    assert "All calculations verified!" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../outside.csv",
+        "../outside.json",
+        "sub/../../outside.csv",
+        "./.././outside.csv",
+        "../workspace-other/rows.csv",  # its name starts with the workspace's
+        "..",
+    ],
+)
+def test_a_path_that_leaves_the_workspace_is_refused(
+    path, workspace, monkeypatch, capsys
+):
+    assert_refused(path, workspace, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["outside.csv", "workspace-other/rows.csv", "workspace/../outside.csv"],
+)
+def test_an_absolute_path_outside_is_refused(name, workspace, monkeypatch, capsys):
+    assert_refused(f"{workspace.parent}/{name}", workspace, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize(
+    "target, path",
+    [("outside.csv", "link"), ("workspace-other", "link/rows.csv")],
+)
+@pytest.mark.parametrize("absolute", [False, True])
+def test_a_link_that_leaves_the_workspace_is_refused(
+    target, path, absolute, workspace, monkeypatch, capsys
+):
+    target = workspace.parent / target
+    try:
+        os.symlink(target, workspace / "link", target_is_directory=target.is_dir())
+    except OSError:
+        pytest.skip("this system does not let the user make links")
+    if absolute:
+        path = workspace / path
+    assert_refused(path, workspace, monkeypatch, capsys)
+
+
+def _calls(tree, name):
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == name
+    ]
+
+
+def test_the_action_opens_no_other_path():
+    """A new open() needs its own review: the exception would hide it."""
+    tree = ast.parse(ENTRYPOINT.read_text(encoding="utf-8"))
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    opened = sorted(
+        (name, ast.unparse(call.args[0]))
+        for name, function in functions.items()
+        for call in _calls(function, "open")
+    )
+    assert opened == [
+        ("_csv_record_lines", "path"),
+        ("action_scan_file", "data_file"),
+        ("action_scan_file", "sarif_path"),
+        ("set_output", "github_output"),
+    ]
+    assert len(_calls(tree, "open")) == len(opened)
+
+    # The two reads get data_file, and its last value is the checked path.
+    readers = _calls(tree, "_csv_record_lines")
+    assert [ast.unparse(call.args[0]) for call in readers] == ["data_file"]
+    values = [
+        ast.unparse(node.value)
+        for node in ast.walk(functions["action_scan_file"])
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "data_file"
+    ]
+    assert values == ["os.getenv('INPUT_DATA_FILE', '')", "_safe_resolve(data_file)"]

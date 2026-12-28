@@ -1,10 +1,18 @@
+# QWED Security policy for this repository. Read from the base branch, so a
+# pull request never weakens the scan that checks it.
 treat_unknown_as_block: true
 ignore_patterns_in_tests: true
+
+# action_entrypoint.py: the scan modes open INPUT_DATA_FILE, a workflow input.
+# Before it is opened, _safe_resolve follows .. and symlinks and refuses a
+# path outside GITHUB_WORKSPACE. The rule does not know that this function
+# checks the path. A suppression cannot name a line, so
+# tests/test_action_file_access.py fails if the file opens any other path, or
+# if a path outside the workspace is read.
+#
+# Each suppression is an exception with an owner and an end date: expires is
+# the last day it applies, after which the scanner drops it with a notice;
+# approved_by is who accepted it; ticket is the open issue that tracks the
+# review due before that date (#133).
 suppressions:
-  # action_entrypoint.py opens data_file (a workflow input) and GITHUB_OUTPUT
-  # (set by the Actions runner). data_file is confined to GITHUB_WORKSPACE by
-  # _safe_resolve: resolve() follows .. and symlinks, then is_relative_to()
-  # refuses anything outside the workspace. The taint engine trusts
-  # sanitizers by name only, by design, so this is a reviewed false positive:
-  # QWED-AI/qwed-security#158. Scoped to this rule in this file.
-  - pattern=taint-os-getenv-to-open reason=false-positive path=action_entrypoint.py
+  - pattern=taint-os-getenv-to-open reason=false-positive path=action_entrypoint.py expires=2027-05-31 approved_by=rahuldass19 ticket=https://github.com/QWED-AI/qwed-finance/issues/133
